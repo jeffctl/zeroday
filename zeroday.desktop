@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ZeroDay
+Comment=Nib, a pocket hacker buddy, reads you cybersecurity news
+Exec=/usr/bin/python3 /usr/local/lib/zeroday/zeroday.py
+Icon=share/images/zeroday.png
+Terminal=false
+Categories=Utility;
+StartupNotify=false

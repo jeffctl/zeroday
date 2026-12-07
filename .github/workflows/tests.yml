@@ -1,0 +1,41 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  debian-arm64:
+    name: Debian 13 ARM64
+    runs-on: ubuntu-24.04-arm
+    container: debian:trixie-slim
+    timeout-minutes: 10
+    steps:
+      - name: Install test dependencies
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends ca-certificates git fonts-dejavu-mono python3-pil python3-qrcode shellcheck
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run tests
+        run: |
+          python3 -B dev/logic_test.py
+          shellcheck install.sh
+      - name: Check staged install and removal
+        run: |
+          stage=$(mktemp -d)
+          launcher="$stage/usr/share/APPLaunch"
+          mkdir -p "$launcher/applications"
+          DESTDIR="$stage" ./install.sh
+          cmp zeroday.py "$stage/usr/local/lib/zeroday/zeroday.py"
+          cmp zeroday.desktop "$launcher/applications/zeroday.desktop"
+          cmp icon.png "$launcher/share/images/zeroday.png"
+          DESTDIR="$stage" ./install.sh --remove
+          test ! -e "$stage/usr/local/lib/zeroday/zeroday.py"
+          test ! -e "$launcher/applications/zeroday.desktop"
+          test ! -e "$launcher/share/images/zeroday.png"
