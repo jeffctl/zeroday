@@ -12,7 +12,7 @@ if ! command -v dpkg-deb >/dev/null || ! command -v dpkg >/dev/null; then
 fi
 
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
-version=${1:-0.3.0-1}
+version=${1:-0.3.0-2}
 dpkg --validate-version "$version"
 output=${OUTPUT_DIR:-"$root/dist"}
 case $output in

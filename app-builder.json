@@ -1,7 +1,7 @@
 {
   "package_name": "zeroday",
   "app_name": "ZeroDay",
-  "version": "0.3.0-1",
+  "version": "0.3.0-2",
   "store": {
     "summary": "Nine security feeds, grouped by story, with QR links to the sources.",
     "description": "ZeroDay brings nine security news feeds to the CardputerZero. Nib types the headlines while you work. Open a report to compare coverage, then scan the QR code for the outlet you want to read.\n\nThe app keeps each publisher's last successful results for offline reading. It shows up to seven days of dated headlines, with a meter that summarizes the last 24 hours. There's also a night clock and a retro terminal animation.",

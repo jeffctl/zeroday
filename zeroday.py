@@ -262,7 +262,9 @@ def sysinfo():
 # ---------------------------------------------------------------------------
 TAG_RE = re.compile(r"<[^>]+>")
 SKIP_TITLE = re.compile(r"^ISC Stormcast", re.I)
-TITLE_TAIL = re.compile(r",?\s*\((?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[^)]*\)\s*$")
+ISC_DATE_TAIL = re.compile(
+    r",?\s*\((?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s+[A-Z][a-z]{2}\s+\d{1,2}(?:st|nd|rd|th)?\)\s*$"
+)
 BOILER = re.compile(r"\s*(The post .{0,300} appeared first on .*|Read more.*|Continue reading.*|\[(?:…|\.\.\.)\].*)$", re.I)
 ATOM = "{http://www.w3.org/2005/Atom}"
 RDF = "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}"
@@ -347,14 +349,16 @@ def feed_entry(el, tag, base, ns):
         elif name in ("pubDate", ATOM + "updated", DC + "date", "date") and not ts:
             ts = parse_date(ch.text)
         elif name in (ns + "description", ATOM + "summary", CONTENT + "encoded",
-                      "encoded", ATOM + "content", "content") and not summary:
+                      "encoded", ATOM + "content", "content") and (not summary or name == "description"):
             description = "".join(ch.itertext())
             has_description |= name == "description" and bool(description.strip())
-            summary = BOILER.sub("", clean(description))[:SUMMARY_LIMIT]
+            if not summary:
+                summary = BOILER.sub("", clean(description))[:SUMMARY_LIMIT]
     if not title and not has_description:
         return None
-    title = TITLE_TAIL.sub("", title)[:TITLE_LIMIT]
-    row = {"t": title, "l": link or permalink, "s": summary, "ts": ts, "src": tag}
+    if tag == "SANS ISC":
+        title = ISC_DATE_TAIL.sub("", title)
+    row = {"t": title[:TITLE_LIMIT], "l": link or permalink, "s": summary, "ts": ts, "src": tag}
     if ident and len(ident) <= ID_LIMIT:
         row["id"] = ident
     return row
@@ -365,7 +369,8 @@ class FeedParser:
         self.tag, self.url = tag, url
         self.path, self.items = [], []
         self.nodes, self.channels = 0, 0
-        self.fields = set()
+        self.fields, self.nonblank_fields = set(), set()
+        self.active_field = None
         self.entry = None
         self.ns = ""
         self.saw_entry = self.valid_entry = False
@@ -401,6 +406,7 @@ class FeedParser:
             self.channel_base = urllib.parse.urljoin(self.root_base, attrs.get(XML_BASE, ""))
         elif path[:-1] == self.channel_path and name in self.required:
             self.fields.add(name)
+            self.active_field = name
 
         if path == self.entry_path:
             self.saw_entry = True
@@ -412,6 +418,9 @@ class FeedParser:
             self.entry.start(name, attrs)
 
     def data(self, data):
+        if self.active_field and data.strip():
+            self.nonblank_fields.add(self.active_field)
+            self.active_field = None
         if self.entry is not None:
             self.entry.data(data)
 
@@ -425,6 +434,8 @@ class FeedParser:
                     if row["t"] and not SKIP_TITLE.match(row["t"]):
                         self.items.append(row)
                 self.entry = None
+        if self.active_field == name and len(self.path) == len(self.channel_path) + 1:
+            self.active_field = None
         self.path.pop()
 
     def doctype(self, *_):
@@ -435,6 +446,8 @@ class FeedParser:
             raise ValueError("missing feed channel or required metadata")
         if self.saw_entry and not self.valid_entry:
             raise ValueError("feed entries have no readable title or description")
+        if not self.items and not (self.required - {RSS1 + "items"}) <= self.nonblank_fields:
+            raise ValueError("empty feed has blank channel metadata")
         return self.items
 
 
@@ -485,6 +498,13 @@ class FeedRedirect(urllib.request.HTTPRedirectHandler):
         if request is not None:
             self.add_validators(request)
         return request
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        # urllib drains the redirect response before opening the next URL.
+        fp.close()
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 def fetch_feed(tag, url, etag="", modified="", resolved_url=None):
@@ -601,6 +621,10 @@ def cluster(items):
     caps = [_cap_toks(i["t"]) for i in items]
     cves = [set(CVE.findall(i["t"].upper())) for i in items]
     titles = [i["t"].casefold() for i in items]
+    bulletin_ids = []
+    for ids, item in zip(cves, items):
+        mentions = ids or set(CVE.findall(item["s"].upper()))
+        bulletin_ids.append(next(iter(mentions)) if len(mentions) == 1 else None)
     roundup = [bool(ROUNDUP.match(t)) for t in titles]
     df = Counter(w for f in full for w in f)
     idf = {w: math.log(max(n, 2) / c) for w, c in df.items()}
@@ -612,7 +636,11 @@ def cluster(items):
             return 0.0
         if roundup[a] != roundup[b] or (cves[a] and cves[b] and cves[a].isdisjoint(cves[b])):
             return 0.0
-        if (items[a]["l"] and items[a]["l"] == items[b]["l"]) or (ta and tb and titles[a] == titles[b]):
+        if items[a]["l"] and items[a]["l"] == items[b]["l"]:
+            return 1.0
+        if ta and tb and titles[a] == titles[b]:
+            if bulletin_ids[a] and bulletin_ids[b] and bulletin_ids[a] != bulletin_ids[b]:
+                return 0.0
             return 1.0
         if roundup[a]:
             return 0.0
@@ -810,6 +838,11 @@ UNCONFIRMED_EXPLOIT = re.compile(
     r"(?: (?:be|being|been|have|actively|active|currently|known|yet|confirmed|observed|any|signs|evidence|of|"
     r"that|it|has|had|was|were|are|is|believed|to)){0,8} exploit[a-z]*\b"
 )
+UNCONFIRMED_ZERO_DAY = re.compile(
+    r"\b(?:not (?:an? )?(?:(?:known|confirmed) )?|no (?:(?:known|confirmed) )?|"
+    r"(?:no|without) (?:signs|evidence) of (?:an? )?(?:(?!and |or |but |while |that )[a-z0-9]+ ){0,2})"
+    r"(?:zero days?|0 days?|zerodays?)\b"
+)
 
 
 def categorize(it):
@@ -817,7 +850,11 @@ def categorize(it):
     norm = norm.replace(" critical infrastructure ", " infrastructure ")
     hits = []
     for c in CATS:
-        text = UNCONFIRMED_EXPLOIT.sub(" ", norm) if c[0] == "exploit" else norm
+        text = norm
+        if c[0] == "0day":
+            text = UNCONFIRMED_ZERO_DAY.sub(" ", norm)
+        elif c[0] == "exploit":
+            text = UNCONFIRMED_EXPLOIT.sub(" ", norm)
         for kw in c[5]:
             if (" " + kw[:-1]) in text if kw.endswith("*") else (" " + kw + " ") in text:
                 hits.append(c[0])
@@ -955,6 +992,7 @@ def build_view(raw, notes, now=None):
 
 CACHE_SCHEMA = 2
 CACHE_BYTES = 4_000_000
+CONF_BYTES = 65_536
 
 
 def read_json(path, byte_limit):
@@ -968,7 +1006,7 @@ def read_json(path, byte_limit):
     return json.loads(data)
 
 
-def write_json(path, data):
+def write_json(path, data, byte_limit):
     parent = os.path.dirname(path) or "."
     os.makedirs(parent, exist_ok=True)
     temp = None
@@ -978,6 +1016,8 @@ def write_json(path, data):
             temp = f.name
             json.dump(data, f, ensure_ascii=False, allow_nan=False)
             f.flush()
+            if os.fstat(f.fileno()).st_size > byte_limit:
+                raise ValueError("JSON file exceeds size limit")
             os.fsync(f.fileno())
         os.replace(temp, path)
         temp = None
@@ -990,6 +1030,11 @@ def valid_stamp(value):
     return type(value) in (int, float) and 0 <= value <= 253402300799
 
 
+def valid_snapshot_times(entry, now):
+    checked, downloaded = entry.get("checked"), entry.get("downloaded")
+    return valid_stamp(checked) and valid_stamp(downloaded) and downloaded <= checked <= now
+
+
 def valid_text(value, limit):
     return isinstance(value, str) and len(value) <= limit and not re.search(r"[\ud800-\udfff]", value)
 
@@ -997,10 +1042,15 @@ def valid_text(value, limit):
 def cache_row(row, tag):
     if not isinstance(row, dict) or row.get("src") != tag or not valid_stamp(row.get("ts")):
         return None
-    limits = {"t": TITLE_LIMIT, "l": LINK_LIMIT, "s": SUMMARY_LIMIT}
-    if not row.get("t") or any(not valid_text(row.get(k), limit) for k, limit in limits.items()):
+    title = row.get("t")
+    if not isinstance(title, str) or not title:
+        return None
+    title = title[:TITLE_LIMIT]
+    if not (valid_text(title, TITLE_LIMIT) and valid_text(row.get("l"), LINK_LIMIT)
+            and valid_text(row.get("s"), SUMMARY_LIMIT)):
         return None
     keep = {k: row[k] for k in ("t", "l", "s", "ts", "src")}
+    keep["t"] = title
     keep["l"] = clean_link(keep["l"])
     if row.get("id") and valid_text(row["id"], ID_LIMIT):
         keep["id"] = row["id"]
@@ -1032,18 +1082,14 @@ def load_cache():
             if not isinstance(entry, dict) or entry.get("url") != url or not isinstance(entry.get("items"), list):
                 continue
             rows = [cache_row(row, tag) for row in entry["items"][:PER_FEED]]
-            checked = entry.get("checked")
-            downloaded = entry.get("downloaded")
-            if (None in rows or len(entry["items"]) > PER_FEED
-                    or not valid_stamp(checked) or not valid_stamp(downloaded)
-                    or not downloaded <= checked <= now):
+            if None in rows or len(entry["items"]) > PER_FEED or not valid_snapshot_times(entry, now):
                 snapshots[tag] = publisher_snapshot(url, [row for row in rows if row is not None])
             else:
                 resolved_url = entry.get("resolved_url", "")
                 if not valid_text(resolved_url, LINK_LIMIT) or not clean_link(resolved_url):
                     resolved_url = ""
-                snapshots[tag] = publisher_snapshot(url, rows, checked, header_value(entry.get("etag")),
-                                                     header_value(entry.get("modified")), downloaded, resolved_url)
+                snapshots[tag] = publisher_snapshot(url, rows, entry["checked"], header_value(entry.get("etag")),
+                                                     header_value(entry.get("modified")), entry["downloaded"], resolved_url)
     elif "schema" not in data and isinstance(data.get("items"), list):
         for tag, url in FEEDS:
             rows = [row for item in data["items"] if (row := cache_row(item, tag)) is not None][:PER_FEED]
@@ -1063,7 +1109,7 @@ def load_cache():
 
 def load_conf():
     try:
-        conf = read_json(CONF_FILE, 65_536)
+        conf = read_json(CONF_FILE, CONF_BYTES)
     except (OSError, ValueError, RecursionError):
         return {}
     if not isinstance(conf, dict):
@@ -1075,7 +1121,7 @@ def load_conf():
 
 def save_conf(conf):
     try:
-        write_json(CONF_FILE, conf)
+        write_json(CONF_FILE, conf, CONF_BYTES)
     except (OSError, ValueError) as e:
         log("conf", e)
 
@@ -1092,14 +1138,17 @@ def save_cache(snapshots, notes):
         with open(CACHE_FILE + ".lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             saved, saved_notes = load_cache()
+            now = time.time()
             for tag, entry in snapshots.items():
+                if not valid_snapshot_times(entry, now):
+                    continue
                 previous = saved.get(tag)
                 # A 304 can recheck an old download while the other process fetches a new one.
                 if previous is None or (entry["downloaded"], entry["checked"]) >= (
                         previous["downloaded"], previous["checked"]):
                     saved[tag] = entry
             write_json(CACHE_FILE, {"schema": CACHE_SCHEMA, "feeds": saved,
-                                    "notes": keep_notes(raw_rows(saved), saved_notes | notes)})
+                                    "notes": keep_notes(raw_rows(saved), saved_notes | notes)}, CACHE_BYTES)
     except (OSError, ValueError) as e:
         log("cache", e)
 
@@ -1151,19 +1200,22 @@ class Fetcher(threading.Thread):
             old = self.snapshots
             snapshots = dict(old)
             requests = []
+            now = time.time()
             for tag, url in FEEDS:
                 entry = old.get(tag, {})
+                if not valid_snapshot_times(entry, now):
+                    entry = {}
                 requests.append((tag, url, entry.get("etag", ""), entry.get("modified", ""),
                                  entry.get("resolved_url", "")))
             responses = fetch_all(requests)
             now = time.time()
             failed = set()
             for (tag, url), response in zip(FEEDS, responses):
-                if response is None or (response.items is None and tag not in old):
+                if response is None or (response.items is None and not valid_snapshot_times(old.get(tag, {}), now)):
                     failed.add(tag)
                     continue
                 rows = old[tag]["items"] if response.items is None else response.items
-                checked = response.checked if response.checked is not None else now
+                checked = min(response.checked, now) if response.checked is not None else now
                 downloaded = old[tag]["downloaded"] if response.items is None else checked
                 snapshots[tag] = publisher_snapshot(url, rows, checked, response.etag, response.modified,
                                                     downloaded, response.resolved_url)
@@ -1498,6 +1550,7 @@ class Keyboard:
     LETTERS.update(zip(range(2, 12), "1234567890"))
 
     EVENT = struct.Struct("llHHi")
+    SHIFT_KEYS = (42, 54)
 
     def __init__(self):
         configured = os.getenv("APPLAUNCH_LINUX_KEYBOARD_DEVICE")
@@ -1522,8 +1575,14 @@ class Keyboard:
                 fcntl.ioctl(self.fd, 0x40044590, 1)  # EVIOCGRAB, for standalone runs
             except OSError:
                 pass
-        self.shift = False
+        self.shifts = set()
+        self.sync_lost = False
         self.buf = b""
+
+    def resync(self):
+        state = bytearray(8)
+        fcntl.ioctl(self.fd, 0x80084518, state)  # EVIOCGKEY(8) covers both Shift keys.
+        self.shifts = {key for key in self.SHIFT_KEYS if state[key // 8] & (1 << (key % 8))}
 
     def read(self):
         try:
@@ -1538,15 +1597,29 @@ class Keyboard:
         self.buf = self.buf[end:]
         keys = []
         for _, _, typ, code, val in events:
+            if typ == 0 and code == 3:  # EV_SYN/SYN_DROPPED
+                self.sync_lost = True
+            if self.sync_lost:
+                if typ == 0 and code == 0:  # EV_SYN/SYN_REPORT
+                    self.resync()
+                    self.sync_lost = False
+                    # EVIOCGKEY flushes older EV_KEY events still in the kernel.
+                    # Drop the rest of this read so it cannot replay earlier state.
+                    self.buf = b""
+                    break
+                continue
             if typ != 1:
                 continue
-            if code in (42, 54):
-                self.shift = bool(val)
+            if code in self.SHIFT_KEYS:
+                if val == 0:
+                    self.shifts.discard(code)
+                elif val == 1:
+                    self.shifts.add(code)
                 continue
             if val not in (1, 2):
                 continue
             k = self.SPECIAL.get(code) or self.LETTERS.get(code)
-            if code == 53 and self.shift:
+            if code == 53 and self.shifts:
                 k = "?"
             if k:
                 keys.append(k)
@@ -1776,6 +1849,7 @@ class App:
             self.show(self.idx, now)
         if prev in ("report", "qr") and mode not in ("report", "qr"):
             self.report, self.report_sources, self.qr = [], (), None
+        if mode == "main" and prev in ("report", "qr", "help", "hack"):
             self.advance_at = max(self.head_done, now) + ADVANCE
         if mode == "sleep":
             self.bl.dim()
@@ -2074,20 +2148,27 @@ class App:
         return img
 
     def draw_story(self, d, now, it):
+        meta = "%s  %02d/%02d" % (ago(it["ts"], time.time()), self.idx + 1, len(self.items))
+        meta_x = X1 - tl(F_TINY, meta)
+        more = "+%d" % (it["n"] - 1) if it["n"] > 1 else ""
+        category = CAT.get(it["cat"])
+        badge_width = tl(F_B9, category[1]) + 4 if category else 0
+        more_width = tl(F_B9, more) + 4 if more else 0
+        source_width = meta_x - X0 - badge_width - more_width - 9
         src = it["src"]
+        if tl(F_B9, src) > source_width:
+            chars = int(source_width // tl(F_B9, "M"))
+            src = src[:chars - 1] + "…" if chars > 0 else ""
         d.text((X0, 18), src, font=F_B9, fill=AMBER)
         x = X0 + tl(F_B9, src) + 5
-        if it["n"] > 1:                                  # covered by more outlets
-            more = "+%d" % (it["n"] - 1)
+        if more:
             d.text((x - 1, 18), more, font=F_B9, fill=G)
-            x += tl(F_B9, more) + 4
-        if it["cat"]:
-            _, badge, col, *_ = CAT[it["cat"]]
-            bw = tl(F_B9, badge) + 4
-            d.rectangle([x, 18, x + bw, 28], fill=col)
+            x += more_width
+        if category:
+            _, badge, col, *_ = category
+            d.rectangle([x, 18, x + badge_width, 28], fill=col)
             d.text((x + 2, 18), badge, font=F_B9, fill=BLACK)
-        meta = "%s  %02d/%02d" % (ago(it["ts"], time.time()), self.idx + 1, len(self.items))
-        d.text((X1 - tl(F_TINY, meta), 19), meta, font=F_TINY, fill=G3)
+        d.text((meta_x, 19), meta, font=F_TINY, fill=G3)
         lay = self.lay
         n = int((now - self.story_t0) * CPS_HEAD)
         cx, cy = type_out(d, X0, 33, lay.lines, lay.font, lay.lh, n, INK)

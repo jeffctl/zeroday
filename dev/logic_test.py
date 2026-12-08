@@ -8,7 +8,7 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import zeroday as z
@@ -53,6 +53,9 @@ class NewsTests(unittest.TestCase):
             ("Attackers exploit a patched gateway flaw", "exploit"),
             ("Vendor says gateway flaw is not actively exploited", "vuln"),
             ("Researchers release proof of concept for patched bug", "vuln"),
+            ("Vendor says Gateway vulnerability is not a zero-day", "vuln"),
+            ("Vendor says no evidence of a Gateway zero-day vulnerability", "vuln"),
+            ("Vendor says zero-day vulnerability was not actively exploited", "0day"),
         ]:
             with self.subTest(title=title):
                 self.assertEqual(z.categorize({"t": title})["cat"], wanted)
@@ -101,6 +104,15 @@ class NewsTests(unittest.TestCase):
         rows = [story("Microsoft Exchange outage", stamp=now - 1),
                 story("Microsoft Exchange update", "TWO", stamp=now - 2)]
         self.assertEqual(len(z.build_view(rows, {}, now)), 2)
+
+    def test_same_generic_headline_with_different_cve_summaries_stays_separate(self):
+        now = 1_800_000_000
+        title = "Acme publishes a Gateway security update"
+        first = dict(story(title, stamp=now - 1), s="The bulletin covers CVE-2099-12345.")
+        second = dict(story(title, "TWO", stamp=now - 2), s="The bulletin covers CVE-2099-67890.")
+        self.assertEqual(len(z.build_view([first, second], {}, now)), 2)
+        second["s"] = first["s"]
+        self.assertEqual(len(z.build_view([first, second], {}, now)), 1)
 
     def test_threat_keeps_recent_evidence_from_alternate_coverage(self):
         now = 1_800_000_000
@@ -151,16 +163,46 @@ class FeedTests(unittest.TestCase):
         with patch.object(z, "FEED_BYTES", len(RSS) - 1), self.assertRaises(ValueError):
             z.parse_feed(RSS, "ONE")
 
+    def test_sans_date_trim_leaves_parenthetical_names_intact(self):
+        for title in (b"Gateway defense update (Sunburst)", b"Gateway defense update (Monero)"):
+            row, = z.parse_feed(RSS.replace(b"Gateway update", title), "ONE")
+            self.assertEqual(row["t"], title.decode())
+        data = RSS.replace(b"Gateway update", b"Gateway defense update (Mon, Dec 7th)")
+        row, = z.parse_feed(data, "SANS ISC")
+        self.assertEqual(row["t"], "Gateway defense update")
+
     def test_empty_feed_distinguishes_invalid_and_filtered_entries(self):
         start = RSS.index(b"<item>")
         end = RSS.index(b"</item>") + len(b"</item>")
         for entry in (b"", b"<item><title>ISC Stormcast</title></item>",
-                      b"<item><description>No headline supplied.</description></item>"):
+                      b"<item><description>No headline supplied.</description></item>",
+                      b"<item><content>Details.</content><description>No headline supplied.</description></item>"):
             with self.subTest(entry=entry):
                 self.assertEqual(z.parse_feed(RSS[:start] + entry + RSS[end:], "ONE"), [])
         invalid = b"<item><guid>empty</guid></item>"
         with self.assertRaisesRegex(ValueError, "no readable title"):
             z.parse_feed(RSS[:start] + invalid + RSS[end:], "ONE")
+        with self.assertRaisesRegex(ValueError, "blank channel metadata"):
+            z.parse_feed(b"<rss><channel><title/><link/><description/></channel></rss>", "ONE")
+
+    def test_redirect_bodies_are_closed_before_the_next_request(self):
+        handler = z.FeedRedirect(ONE, {})
+        for code in (301, 302, 303, 307, 308):
+            with self.subTest(code=code):
+                body = Mock()
+                parent = Mock()
+                handler.add_parent(parent)
+
+                def after_close():
+                    body.close.assert_called_once()
+                    return b""
+
+                body.read.side_effect = after_close
+                req = z.urllib.request.Request(ONE)
+                req.timeout = 10
+                result = getattr(handler, f"http_error_{code}")(req, body, code, "Redirect", {"location": TWO})
+                self.assertIs(result, parent.open.return_value)
+                self.assertEqual(parent.open.call_args.args[0].full_url, TWO)
 
     def test_feed_deadline_rejects_eof_returned_after_timeout(self):
         chunks = iter((RSS, b""))
@@ -227,15 +269,28 @@ class CacheAndAppTests(unittest.TestCase):
 
     def test_cache_schema_migration_and_settings(self):
         self.cache.parent.mkdir()
-        row = story("Gateway update")
+        row = story("Gateway update " + "x" * z.TITLE_LIMIT)
         self.cache.write_text(json.dumps({"items": [row, {"src": "ONE"}], "fetched": 100,
                                           "notes": {row["l"]: ["sample note", "sample note"]}}))
         f = z.Fetcher()
         self.assertEqual(f.items[0]["note"], "sample note")
+        self.assertEqual(f.items[0]["t"], row["t"][:z.TITLE_LIMIT])
         self.cache.write_text("[]")
         self.assertEqual(z.Fetcher().items, [])
         z.save_conf({"scanlines": True})
         self.assertEqual(z.load_conf(), {"scanlines": True})
+
+    def test_oversized_cache_update_keeps_previous_readable_file(self):
+        old = story("Cached story", id="old")
+        new = dict(story("Updated story", id="new"), s="Ω" * 150)
+        now = time.time()
+        z.save_cache({"ONE": z.publisher_snapshot(ONE, [old], now - 1)}, {})
+        previous = self.cache.read_bytes()
+        with patch.object(z, "CACHE_BYTES", len(previous) + 20):
+            z.save_cache({"ONE": z.publisher_snapshot(ONE, [new], now)}, {})
+            self.assertEqual(self.cache.read_bytes(), previous)
+            self.assertEqual(z.Fetcher().items[0]["id"], "old")
+        self.assertFalse(list(self.cache.parent.glob(".headlines.json.*")))
 
     def test_failures_retain_each_publisher_and_skip_cache_write(self):
         fresh = story("Old cached advisory", id="a")
@@ -293,6 +348,35 @@ class CacheAndAppTests(unittest.TestCase):
             self.assertEqual(f.snapshots["ONE"]["etag"], "")
             z.save_cache({"ONE": new}, {})
             self.assertEqual(z.Fetcher().items[0]["id"], "new")
+
+    def test_late_recheck_after_clock_step_keeps_another_process_download(self):
+        clock = 5000
+        old = z.publisher_snapshot(ONE, [story("Last bulletin", stamp=900, id="old")],
+                                   clock, '"v1"', resolved_url=ONE)
+        new = z.publisher_snapshot(ONE, [story("Current bulletin", stamp=950, id="new")],
+                                   2050, '"v2"', resolved_url=ONE)
+
+        def fetch(request):
+            nonlocal clock
+            if request[0] != "ONE":
+                return None
+            self.assertEqual(request[2], '"v1"')
+            clock = 2100
+            z.save_cache({"ONE": new}, {})
+            return z.FeedResult(None, '"v1"', "", clock, ONE)
+
+        with patch.object(z.time, "time", side_effect=lambda: clock):
+            z.save_cache({"ONE": old}, {})
+            f = z.Fetcher()
+            with patch.object(z, "fetch_safe", side_effect=fetch):
+                f.refresh()
+            self.assertIn("ONE", f.failed)
+            z.save_cache({"ONE": dict(old, checked=clock)}, {})
+            self.assertEqual(z.Fetcher().items[0]["id"], "new")
+            with patch.object(z, "fetch_safe", return_value=None) as last_fetch:
+                f.refresh()
+            req = next(call.args[0] for call in last_fetch.call_args_list if call.args[0][0] == "ONE")
+            self.assertEqual(req[2:], ("", "", ""))
 
     def test_validators_are_scoped_to_the_redirected_resource(self):
         hits = []
@@ -422,6 +506,26 @@ class CacheAndAppTests(unittest.TestCase):
         self.assertEqual(app.mode, "main")
         self.assertFalse(light.dimmed)
 
+    def test_return_from_help_and_hack_keeps_the_story(self):
+        for key, overlay in (("i", "help"), ("h", "hack")):
+            with self.subTest(overlay=overlay):
+                f = z.Fetcher()
+                f.items = z.build_view([story("First advisory", id="first"),
+                                        story("Second advisory", link="https://one.example.test/second", id="second")], {})
+                app = z.App(f, z.NoBacklight(), 0)
+                app.on_key("x", 1)
+                before = app.idx
+                app.on_key(key, 2)
+                self.assertEqual(app.mode, overlay)
+                now = app.advance_at + 1
+                app.tick(now)
+                app.on_key("esc", now)
+                app.tick(now)
+                self.assertEqual(app.mode, "main")
+                self.assertEqual(app.idx, before)
+                app.tick(now + z.ADVANCE + 0.1)
+                self.assertNotEqual(app.idx, before)
+
     def test_failed_idle_dim_leaves_navigation_and_tries_once(self):
         f = z.Fetcher()
         f.items = z.build_view([story("First advisory", id="first"),
@@ -449,6 +553,17 @@ class CacheAndAppTests(unittest.TestCase):
         scale = qr.width // modules
         self.assertGreater(qr.crop((0, 0, 4 * scale, qr.height)).getextrema()[0], 0)
         self.assertIsNone(z.article_qr("https://one.example.test/" + "x" * 3_000))
+
+    def test_main_badge_reserves_space_for_undated_and_story_counter(self):
+        app = z.App(z.Fetcher(), z.NoBacklight(), 0.0)
+        it = {"src": "BLEEPINGCOMPUTER", "n": 2, "cat": "exploit", "ts": 0}
+        app.items, app.idx = [it] * 90, 89
+        app.lay = z.fit_headline("Gateway security update", 210)
+        draw = Mock()
+        app.draw_story(draw, 10.0, it)
+        badge = next(call.args[0] for call in draw.rectangle.call_args_list if call.args[0][1] == 18)
+        meta = next(call.args[0] for call in draw.text.call_args_list if call.args[1] == "undated  90/90")
+        self.assertLessEqual(badge[2], meta[0] - 4)
 
 
 class KeyboardTests(unittest.TestCase):
@@ -500,6 +615,47 @@ class KeyboardTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "device lost"):
                 kb.read()
             with self.assertRaisesRegex(OSError, "keyboard disconnected"):
+                kb.read()
+
+    def test_keyboard_discards_overrun_and_restores_held_shifts(self):
+        def event(typ, code, val=0):
+            return struct.pack("llHHi", 0, 0, typ, code, val)
+
+        with (patch.dict(z.os.environ, {"APPLAUNCH_LINUX_KEYBOARD_DEVICE": "/dev/input/configured"}),
+              patch.object(z.os, "open", return_value=42)):
+            kb = z.Keyboard()
+
+        def get_keys(fd, request, state):
+            self.assertEqual((fd, request, len(state)), (42, 0x80084518, 8))
+            state[54 // 8] |= 1 << (54 % 8)
+            return len(state)
+
+        reads = [
+            event(1, 45, 1) + event(0, 0) + event(0, 3) + event(1, 16, 1),
+            BlockingIOError(),
+            event(1, 42, 1) + event(0, 0) + event(1, 16, 1) + event(0, 0),
+            event(1, 42) + event(1, 53, 1) + event(0, 0),
+            event(1, 54) + event(1, 53, 1) + event(1, 28, 1) + event(0, 0),
+        ]
+        with (patch.object(z.os, "read", side_effect=reads),
+              patch.object(z.fcntl, "ioctl", side_effect=get_keys) as ioctl):
+            self.assertEqual(kb.read(), ["x"])
+            self.assertEqual(kb.read(), [])
+            ioctl.assert_not_called()
+            self.assertEqual(kb.read(), [])
+            ioctl.assert_called_once()
+            self.assertEqual(kb.read(), ["?"])
+            self.assertEqual(kb.read(), ["enter"])
+
+    def test_keyboard_propagates_device_loss_during_resync(self):
+        with (patch.dict(z.os.environ, {"APPLAUNCH_LINUX_KEYBOARD_DEVICE": "/dev/input/configured"}),
+              patch.object(z.os, "open", return_value=42)):
+            kb = z.Keyboard()
+        dropped = struct.pack("llHHi", 0, 0, 0, 3, 0)
+        report = struct.pack("llHHi", 0, 0, 0, 0, 0)
+        with (patch.object(z.os, "read", return_value=dropped + report),
+              patch.object(z.fcntl, "ioctl", side_effect=OSError("device lost"))):
+            with self.assertRaisesRegex(OSError, "device lost"):
                 kb.read()
 
 
