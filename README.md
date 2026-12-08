@@ -23,11 +23,13 @@ cd zeroday
 
 Open **ZeroDay** from APPLaunch. The installer copies the app to `/usr/local/lib/zeroday`. Run `./install.sh --remove` to remove it. Your cache and settings stay in your home directory.
 
+To build and try the Debian package, see the [App Store test guide](packaging/STORE.md).
+
 ## Feeds
 
 ZeroDay checks BleepingComputer, The Hacker News, Krebs on Security, SecurityWeek, Dark Reading, The Record, SANS ISC, Schneier on Security, and The Register every 15 minutes. Press `r` to check now. A failed request leaves that publisher's last successful results available offline.
 
-The reader shows up to seven days of dated headlines. Undated stories are labeled. The threat meter summarizes the last 24 hours of collected headlines and reads `NO DATA` when there are none.
+The reader shows up to seven days of dated headlines. Undated stories are labeled. The threat meter counts each story once using the strongest category across its coverage in the last 24 hours. It reads `NO DATA` when there are no dated headlines in that window.
 
 The counter next to a headline shows how many other outlets are in the group. Press `x` on the QR screen to switch outlets.
 
@@ -64,7 +66,7 @@ python3 zeroday.py --fetch
 python3 zeroday.py --shots /tmp/zeroday-shots
 ```
 
-GitHub Actions runs the regression tests and a staged install and removal on Debian 13 ARM64. The tests use local fixtures and run without display hardware. `--fetch` checks the live feeds and prints the headlines. `--shots` renders sample screens using recent headlines from the cache or a feed refresh.
+GitHub Actions runs the regression tests and checks both installers on Debian 13 ARM64. The tests use local fixtures and run without display hardware. `--fetch` checks the live feeds and prints the headlines. `--shots` renders sample screens using recent headlines from the cache or a feed refresh.
 
 ## Local files
 

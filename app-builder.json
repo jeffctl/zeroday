@@ -1,0 +1,41 @@
+{
+  "package_name": "zeroday",
+  "app_name": "ZeroDay",
+  "version": "0.3.0-1",
+  "store": {
+    "summary": "Nine security feeds, grouped by story, with QR links to the sources.",
+    "description": "ZeroDay brings nine security news feeds to the CardputerZero. Nib types the headlines while you work. Open a report to compare coverage, then scan the QR code for the outlet you want to read.\n\nThe app keeps each publisher's last successful results for offline reading. It shows up to seven days of dated headlines, with a meter that summarizes the last 24 hours. There's also a night clock and a retro terminal animation.",
+    "categories": ["Security", "Media"],
+    "author": {"github": "jeffctl", "display_name": "jeffctl"},
+    "license": "MIT",
+    "source_repo": "https://github.com/jeffctl/zeroday",
+    "share_code": "ZDAY",
+    "permissions": {
+      "camera": false,
+      "microphone": false,
+      "imu": false,
+      "network": true,
+      "additional_hardware": false,
+      "background_service": false,
+      "external_display": false
+    },
+    "icon": "store/icon.png",
+    "screenshots": [
+      "store/screenshots/headlines.png",
+      "store/screenshots/report.png",
+      "store/screenshots/qr.png",
+      "store/screenshots/clock.png",
+      "store/screenshots/terminal.png"
+    ],
+    "locales": {
+      "zh-CN": {
+        "title": "ZeroDay",
+        "summary": "汇集九个网络安全新闻源，合并同一事件的报道，扫码阅读原文。"
+      },
+      "ja": {
+        "title": "ZeroDay",
+        "summary": "9つのセキュリティニュースフィードを話題ごとにまとめ、QRコードで元の記事を開けます。"
+      }
+    }
+  }
+}

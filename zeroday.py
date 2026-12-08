@@ -30,6 +30,7 @@ from email.utils import parsedate_to_datetime
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 W, H = 320, 170
+VERSION = "0.3.0"
 BUDDY = "NIB"                     # rename your buddy here
 CACHE_DIR = os.path.expanduser("~/.cache/zeroday")
 CACHE_FILE = os.path.join(CACHE_DIR, "headlines.json")
@@ -277,7 +278,7 @@ FEED_TIMEOUT = 10
 FEED_BODY_TIMEOUT = 30
 FEED_WORKERS = 2
 TITLE_LIMIT, LINK_LIMIT, ID_LIMIT, SUMMARY_LIMIT = 512, 4096, 4096, 700
-FeedResult = namedtuple("FeedResult", "items etag modified checked", defaults=(None,))
+FeedResult = namedtuple("FeedResult", "items etag modified checked resolved_url", defaults=(None, ""))
 
 
 def clean(s):
@@ -321,6 +322,7 @@ def parse_date(s):
 def feed_entry(el, tag, base, ns):
     title = link = summary = ident = permalink = ""
     ts = 0
+    has_description = False
     for ch in el:
         name = ch.tag
         if name == ns + "title":
@@ -346,10 +348,12 @@ def feed_entry(el, tag, base, ns):
             ts = parse_date(ch.text)
         elif name in (ns + "description", ATOM + "summary", CONTENT + "encoded",
                       "encoded", ATOM + "content", "content") and not summary:
-            summary = BOILER.sub("", clean("".join(ch.itertext())))[:SUMMARY_LIMIT]
-    title = TITLE_TAIL.sub("", title)[:TITLE_LIMIT]
-    if not title or SKIP_TITLE.match(title):
+            description = "".join(ch.itertext())
+            has_description |= name == "description" and bool(description.strip())
+            summary = BOILER.sub("", clean(description))[:SUMMARY_LIMIT]
+    if not title and not has_description:
         return None
+    title = TITLE_TAIL.sub("", title)[:TITLE_LIMIT]
     row = {"t": title, "l": link or permalink, "s": summary, "ts": ts, "src": tag}
     if ident and len(ident) <= ID_LIMIT:
         row["id"] = ident
@@ -364,6 +368,7 @@ class FeedParser:
         self.fields = set()
         self.entry = None
         self.ns = ""
+        self.saw_entry = self.valid_entry = False
 
     def start(self, name, attrs):
         self.path.append(name)
@@ -397,10 +402,12 @@ class FeedParser:
         elif path[:-1] == self.channel_path and name in self.required:
             self.fields.add(name)
 
-        if path == self.entry_path and len(self.items) < PER_FEED:
-            self.entry = ET.TreeBuilder()
-            parent_base = self.root_base if self.ns == RSS1 else self.channel_base
-            self.entry_base = urllib.parse.urljoin(parent_base, attrs.get(XML_BASE, ""))
+        if path == self.entry_path:
+            self.saw_entry = True
+            if len(self.items) < PER_FEED:
+                self.entry = ET.TreeBuilder()
+                parent_base = self.root_base if self.ns == RSS1 else self.channel_base
+                self.entry_base = urllib.parse.urljoin(parent_base, attrs.get(XML_BASE, ""))
         if self.entry is not None:
             self.entry.start(name, attrs)
 
@@ -414,7 +421,9 @@ class FeedParser:
             if tuple(self.path) == self.entry_path:
                 row = feed_entry(self.entry.close(), self.tag, self.entry_base, self.ns)
                 if row is not None:
-                    self.items.append(row)
+                    self.valid_entry = True
+                    if row["t"] and not SKIP_TITLE.match(row["t"]):
+                        self.items.append(row)
                 self.entry = None
         self.path.pop()
 
@@ -424,6 +433,8 @@ class FeedParser:
     def close(self):
         if self.channels != 1 or self.fields != self.required:
             raise ValueError("missing feed channel or required metadata")
+        if self.saw_entry and not self.valid_entry:
+            raise ValueError("feed entries have no readable title or description")
         return self.items
 
 
@@ -436,6 +447,8 @@ def parse_feed_stream(read, tag, url="", content_length=None, deadline=None):
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("feed body timed out")
         chunk = read(min(FEED_READ, FEED_BYTES - received + 1))
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("feed body timed out")
         received += len(chunk)
         if received > FEED_BYTES:
             raise ValueError("feed exceeds body size limit")
@@ -458,15 +471,32 @@ def header_value(value):
     return ""
 
 
-def fetch_feed(tag, url, etag="", modified=""):
+class FeedRedirect(urllib.request.HTTPRedirectHandler):
+    def __init__(self, validator_url, validators):
+        self.validator_url, self.validators = validator_url, validators
+
+    def add_validators(self, request):
+        if request.full_url == self.validator_url:
+            for name, value in self.validators.items():
+                request.add_unredirected_header(name, value)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        request = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if request is not None:
+            self.add_validators(request)
+        return request
+
+
+def fetch_feed(tag, url, etag="", modified="", resolved_url=None):
     headers = {"User-Agent": UA, "Accept": "application/rss+xml, application/atom+xml, application/xml;q=0.9, */*;q=0.5"}
-    if etag:
-        headers["If-None-Match"] = etag
-    if modified:
-        headers["If-Modified-Since"] = modified
+    validators = {header: value for header, value in (("If-None-Match", etag), ("If-Modified-Since", modified))
+                  if value}
+    validator_url = url if resolved_url is None else resolved_url
+    redirects = FeedRedirect(validator_url, validators)
     req = urllib.request.Request(url, headers=headers)
+    redirects.add_validators(req)
     try:
-        with urllib.request.urlopen(req, timeout=FEED_TIMEOUT) as response:
+        with urllib.request.build_opener(redirects).open(req, timeout=FEED_TIMEOUT) as response:
             if response.status != 200:
                 raise ValueError("unexpected feed HTTP status %s" % response.status)
             checked = time.time()
@@ -475,13 +505,13 @@ def fetch_feed(tag, url, etag="", modified=""):
                                       int(length) if length is not None and not response.chunked else None,
                                       time.monotonic() + FEED_BODY_TIMEOUT)
             return FeedResult(items, header_value(response.headers.get("ETag")),
-                              header_value(response.headers.get("Last-Modified")), checked)
+                              header_value(response.headers.get("Last-Modified")), checked, response.url)
     except urllib.error.HTTPError as error:
         with error:
-            if error.code != 304 or not (etag or modified):
+            if error.code != 304 or not validators or error.url != validator_url:
                 raise
             return FeedResult(None, header_value(error.headers.get("ETag")) or etag,
-                              header_value(error.headers.get("Last-Modified")) or modified, time.time())
+                              header_value(error.headers.get("Last-Modified")) or modified, time.time(), error.url)
 
 
 def fetch_safe(request):
@@ -574,7 +604,7 @@ def cluster(items):
     roundup = [bool(ROUNDUP.match(t)) for t in titles]
     df = Counter(w for f in full for w in f)
     idf = {w: math.log(max(n, 2) / c) for w, c in df.items()}
-    weight = [sum(idf[w] for w in t) or 1.0 for t in title]
+    weight = [sum(idf[w] for w in t) for t in title]
 
     def same(a, b, need):
         ta, tb = items[a]["ts"], items[b]["ts"]
@@ -591,7 +621,12 @@ def cluster(items):
         ab, ba = title[a] & full[b], title[b] & full[a]
         if len(ab | ba) < 2:
             return 0.0
-        cov = max(sum(idf[w] for w in ab) / weight[a], sum(idf[w] for w in ba) / weight[b])
+        # In a small feed set, shared terms can all have zero weight.
+        if (not weight[a] and not weight[b] and ab == title[a] and ba == title[b]
+                and title[a] - title[b] and title[b] - title[a]):
+            return 1.0
+        cov = max(sum(idf[w] for w in ab) / (weight[a] or 1.0),
+                  sum(idf[w] for w in ba) / (weight[b] or 1.0))
         named = any(df[w] <= 6 and w not in GENERIC for w in caps[a] & caps[b])
         return cov if cov >= 0.75 or (named and cov >= need) else 0.0
 
@@ -793,10 +828,16 @@ def categorize(it):
 
 
 def threat_level(items, now):
-    recent = [i for i in items if i["ts"] and 0 <= now - i["ts"] < DAY]
+    recent = []
+    for item in items:
+        weights = (row["w"] for row in (item, *item.get("alts", ()))
+                   if row["ts"] and 0 <= now - row["ts"] < DAY)
+        weight = max(weights, default=None)
+        if weight is not None:
+            recent.append(weight)
     if not recent:
         return None
-    avg = sum(i["w"] for i in recent) / len(recent)
+    avg = sum(recent) / len(recent)
     for lvl, lim in ((1, 0.5), (2, 0.8), (3, 1.15), (4, 1.5)):
         if avg < lim:
             return lvl
@@ -845,11 +886,15 @@ def big_number(title):
     return None
 
 
+def link_key(it):
+    return "%s\x1flink\x1f%s" % (it["src"], it["l"]) if it["l"] else None
+
+
 def skey(it):
     if it.get("id"):
         return "%s\x1fid\x1f%s" % (it["src"], it["id"])
     if it["l"]:
-        return "%s\x1flink\x1f%s" % (it["src"], it["l"])
+        return link_key(it)
     return "%s\x1ftitle\x1f%s\x1f%s" % (it["src"], it["t"].casefold(), it.get("ts", 0))
 
 
@@ -878,9 +923,8 @@ def assign_notes(items, notes):
     used = Counter(v[1] for k, v in notes.items() if isinstance(v, list) and len(v) == 2)
     for it in reversed(items):                          # oldest first
         k = skey(it)
-        v = notes.get(k) or notes.get(it["l"] or it["t"])
-        if not v:
-            v = next((notes[skey(alt)] for alt in it["alts"] if skey(alt) in notes), None)
+        v = next((notes[key] for row in (it, *it["alts"])
+                  for key in (skey(row), link_key(row), row["l"] or row["t"]) if key in notes), None)
         if not (isinstance(v, list) and len(v) == 2):
             cands = [c for c in note_candidates(it) if len(wrap(c[1], F_TEXT, width)) <= 2] or \
                 [(t, t, 1) for t in LINES[None]]
@@ -903,6 +947,8 @@ def build_view(raw, notes, now=None):
     items = cluster([dict(it) for it in merge((recent,))])[:MAX_ITEMS]
     for it in items:
         categorize(it)
+        for alt in it["alts"]:
+            categorize(alt)
     assign_notes(items, notes)
     return items
 
@@ -961,9 +1007,9 @@ def cache_row(row, tag):
     return keep
 
 
-def publisher_snapshot(url, items, checked=0, etag="", modified="", downloaded=None):
+def publisher_snapshot(url, items, checked=0, etag="", modified="", downloaded=None, resolved_url=""):
     return {"url": url, "items": items, "checked": checked, "etag": etag, "modified": modified,
-            "downloaded": checked if downloaded is None else downloaded}
+            "downloaded": checked if downloaded is None else downloaded, "resolved_url": resolved_url}
 
 
 def raw_rows(snapshots):
@@ -979,6 +1025,7 @@ def load_cache():
         return {}, {}
 
     snapshots = {}
+    now = time.time()
     if data.get("schema") == CACHE_SCHEMA and isinstance(data.get("feeds"), dict):
         for tag, url in FEEDS:
             entry = data["feeds"].get(tag)
@@ -988,11 +1035,15 @@ def load_cache():
             checked = entry.get("checked")
             downloaded = entry.get("downloaded")
             if (None in rows or len(entry["items"]) > PER_FEED
-                    or not valid_stamp(checked) or not valid_stamp(downloaded)):
+                    or not valid_stamp(checked) or not valid_stamp(downloaded)
+                    or not downloaded <= checked <= now):
                 snapshots[tag] = publisher_snapshot(url, [row for row in rows if row is not None])
             else:
+                resolved_url = entry.get("resolved_url", "")
+                if not valid_text(resolved_url, LINK_LIMIT) or not clean_link(resolved_url):
+                    resolved_url = ""
                 snapshots[tag] = publisher_snapshot(url, rows, checked, header_value(entry.get("etag")),
-                                                     header_value(entry.get("modified")), downloaded)
+                                                     header_value(entry.get("modified")), downloaded, resolved_url)
     elif "schema" not in data and isinstance(data.get("items"), list):
         for tag, url in FEEDS:
             rows = [row for item in data["items"] if (row := cache_row(item, tag)) is not None][:PER_FEED]
@@ -1030,7 +1081,7 @@ def save_conf(conf):
 
 
 def keep_notes(rows, notes):
-    keys = {skey(row) for row in rows} | {row["l"] or row["t"] for row in rows}
+    keys = {key for row in rows for key in (skey(row), link_key(row), row["l"] or row["t"]) if key}
     return {key: note for key, note in notes.items() if key in keys}
 
 
@@ -1058,7 +1109,7 @@ def story_keys(item):
     for row in [item] + item["alts"]:
         keys.add(skey(row))
         if row["l"]:
-            keys.add((row["src"], row["l"]))
+            keys.add(link_key(row))
     return keys
 
 
@@ -1099,8 +1150,11 @@ class Fetcher(threading.Thread):
         try:
             old = self.snapshots
             snapshots = dict(old)
-            requests = [(tag, url, old.get(tag, {}).get("etag", ""), old.get(tag, {}).get("modified", ""))
-                        for tag, url in FEEDS]
+            requests = []
+            for tag, url in FEEDS:
+                entry = old.get(tag, {})
+                requests.append((tag, url, entry.get("etag", ""), entry.get("modified", ""),
+                                 entry.get("resolved_url", "")))
             responses = fetch_all(requests)
             now = time.time()
             failed = set()
@@ -1111,7 +1165,8 @@ class Fetcher(threading.Thread):
                 rows = old[tag]["items"] if response.items is None else response.items
                 checked = response.checked if response.checked is not None else now
                 downloaded = old[tag]["downloaded"] if response.items is None else checked
-                snapshots[tag] = publisher_snapshot(url, rows, checked, response.etag, response.modified, downloaded)
+                snapshots[tag] = publisher_snapshot(url, rows, checked, response.etag, response.modified,
+                                                    downloaded, response.resolved_url)
 
             raw = raw_rows(snapshots)
             visible = [row for row in raw if visible_story(row, now)]
@@ -1436,43 +1491,53 @@ class Framebuffer:
 
 class Keyboard:
     SPECIAL = {1: "esc", 14: "back", 15: "tab", 28: "enter", 57: "space", 103: "up", 108: "down",
-               105: "left", 106: "right", 59: "f1", 93: "?"}
+               105: "left", 106: "right", 59: "f1", 93: "?", 138: "f1"}
     LETTERS = dict(zip(range(16, 26), "qwertyuiop"))
     LETTERS.update(zip(range(30, 39), "asdfghjkl"))
     LETTERS.update(zip(range(44, 51), "zxcvbnm"))
     LETTERS.update(zip(range(2, 12), "1234567890"))
 
+    EVENT = struct.Struct("llHHi")
+
     def __init__(self):
-        self.fd = None
-        paths = ["/dev/input/cardputer-zero-internal"]
-        for p in glob.glob("/sys/class/input/event*/device/name"):
-            if "tca8418" in read_text(p).lower():
-                paths.append("/dev/input/" + p.split("/")[4])
-        for p in paths:
+        configured = os.getenv("APPLAUNCH_LINUX_KEYBOARD_DEVICE")
+        if configured:
+            paths = [configured]
+        else:
+            paths = ["/dev/input/cardputer-zero-internal"]
+            for path in glob.glob("/sys/class/input/event*/device/name"):
+                if "tca8418" in read_text(path).lower():
+                    paths.append("/dev/input/" + path.split("/")[4])
+        for path in paths:
             try:
-                self.fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+                self.fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
                 break
-            except OSError:
-                continue
-        if self.fd is not None:
+            except OSError as error:
+                last_error = error
+        else:
+            raise RuntimeError("cannot open CardputerZero keyboard: " + ", ".join(paths)) from last_error
+        # APPLaunch needs its own evdev reader for the long-press exit.
+        if not configured:
             try:
-                fcntl.ioctl(self.fd, 0x40044590, 1)  # EVIOCGRAB: keys are ours while we run
+                fcntl.ioctl(self.fd, 0x40044590, 1)  # EVIOCGRAB, for standalone runs
             except OSError:
                 pass
         self.shift = False
         self.buf = b""
 
     def read(self):
-        if self.fd is None:
-            return []
         try:
-            self.buf += os.read(self.fd, 4096)
-        except OSError:
+            data = os.read(self.fd, 4096)
+        except (BlockingIOError, InterruptedError):
             return []
-        out, n = [], struct.calcsize("llHHi")
-        while len(self.buf) >= n:
-            _, _, typ, code, val = struct.unpack("llHHi", self.buf[:n])
-            self.buf = self.buf[n:]
+        if not data:
+            raise OSError("CardputerZero keyboard disconnected")
+        self.buf += data
+        end = len(self.buf) // self.EVENT.size * self.EVENT.size
+        events = self.EVENT.iter_unpack(memoryview(self.buf)[:end])
+        self.buf = self.buf[end:]
+        keys = []
+        for _, _, typ, code, val in events:
             if typ != 1:
                 continue
             if code in (42, 54):
@@ -1481,22 +1546,22 @@ class Keyboard:
             if val not in (1, 2):
                 continue
             k = self.SPECIAL.get(code) or self.LETTERS.get(code)
-            if k == "/" or (code == 53 and self.shift):
+            if code == 53 and self.shift:
                 k = "?"
             if k:
-                out.append(k)
-        return out
+                keys.append(k)
+        return keys
 
     def close(self):
-        if self.fd is not None:
-            os.close(self.fd)
+        os.close(self.fd)
 
 
 class Backlight:
     """Track the selected level and restore the original on exit."""
 
     def __init__(self):
-        self.path = next(iter(glob.glob("/sys/class/backlight/*/brightness")), None)
+        device = "/sys/class/backlight/backlight/brightness"
+        self.path = device if os.path.exists(device) else next(iter(glob.glob("/sys/class/backlight/*/brightness")), None)
         self.orig = self.cur = self.user = None
         if self.path:
             value = read_text(self.path)
@@ -1529,9 +1594,11 @@ class Backlight:
         return None
 
     def dim(self):
-        if self.user:
-            floor = max(1, (3 * self.maximum + 50) // 100)
-            self.set(min(self.user, max(floor, self.user // 3)))
+        if not self.user:
+            return False
+        floor = max(1, (3 * self.maximum + 50) // 100)
+        level = min(self.user, max(floor, self.user // 3))
+        return level < self.cur and self.set(level)
 
     def restore(self):
         if self.user is not None:
@@ -1551,7 +1618,7 @@ class NoBacklight:
         return self.user
 
     def dim(self):
-        pass
+        return False
 
     def restore(self):
         pass
@@ -1606,6 +1673,7 @@ class App:
         self.conf = load_conf()
         self.scan = bool(self.conf.get("scanlines", False))     # off by default: they streak small text
         self.dimmed = False                                     # idle-dimmed (news keeps going)
+        self.dim_attempted = False
         self.last_key = now
         self.glitch_until = self.pet_until = self.banner_until = 0.0
         self.pet_line = self.banner = ""
@@ -1727,15 +1795,17 @@ class App:
             if now - self.mode_t0 > self.boot_len:
                 self.set_mode("main", now)
             return
-        if not self.dimmed and self.mode != "sleep" and now - self.last_key > (DIM_PLUGGED if self.plug else DIM_BATTERY):
-            self.dimmed = True              # dim the screen, but nib stays up and the news keeps going
-            self.bl.dim()
+        idle_limit = DIM_PLUGGED if self.plug else DIM_BATTERY
+        if not self.dim_attempted and self.mode != "sleep" and now - self.last_key > idle_limit:
+            self.dim_attempted = True
+            self.dimmed = self.bl.dim()
         if self.mode == "main" and not self.paused and self.items and now > self.advance_at:
             self.show(self.idx + 1, now)
 
     # Keys
     def on_key(self, k, now):
         self.last_key = now
+        self.dim_attempted = False
         if self.dimmed:
             self.dimmed = False
             self.bl.restore()               # the key that brightens the screen does nothing else
@@ -1839,7 +1909,7 @@ class App:
 
     def boot_lines(self):
         s = self.info
-        out = [("NIB-OS v0.2  //  CARDPUTER ZERO", None),
+        out = [(f"NIB-OS v{VERSION}  //  CARDPUTER ZERO", None),
                ("CPU  %dx CORTEX-A53" % s["cpus"], "OK"),
                ("RAM  %d MB" % s["ram"], "OK"),
                ("PWR  BATTERY %d%%" % s["bat"] if s["bat"] is not None else "PWR  EXTERNAL", "OK")]
@@ -2179,12 +2249,10 @@ def run():
                     break
                 app.tick(now)
                 fb.write(app.frame(now))
-                wait = (1 / 6 if app.dimmed else INTERVAL[app.mode]) - (time.monotonic() - now)
+                interval = max(INTERVAL[app.mode], 1 / 6) if app.dimmed else INTERVAL[app.mode]
+                wait = interval - (time.monotonic() - now)
                 if wait > 0:
-                    if kb.fd is not None:
-                        select.select([kb.fd], [], [], wait)
-                    else:
-                        time.sleep(wait)
+                    select.select([kb.fd], [], [], wait)
     except Exception:
         import traceback
         log("crash", traceback.format_exc())
@@ -2291,6 +2359,7 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description="ZeroDay RSS reader for CardputerZero")
+    parser.add_argument("--version", action="version", version=f"ZeroDay {VERSION}")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--fetch", action="store_true", help="refresh feeds and print headlines")
     modes.add_argument("--shots", metavar="DIR", help="save sample screens to a directory")

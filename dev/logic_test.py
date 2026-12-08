@@ -89,6 +89,40 @@ class NewsTests(unittest.TestCase):
         ]
         self.assertEqual(sorted(group["n"] for group in z.build_view(rows, {}, now)), [1, 1, 2])
 
+    def test_sparse_feeds_need_mutual_evidence_to_fold(self):
+        now = 1_800_000_000
+        first = "Northbridge issues emergency Gateway update"
+        second = "Gateway login failure prompts Northbridge patch"
+        rows = [dict(story(first, stamp=now - 1), s=second),
+                dict(story(second, "TWO", stamp=now - 2), s=first)]
+        head, = z.build_view(rows, {}, now)
+        self.assertEqual(head["n"], 2)
+
+        rows = [story("Microsoft Exchange outage", stamp=now - 1),
+                story("Microsoft Exchange update", "TWO", stamp=now - 2)]
+        self.assertEqual(len(z.build_view(rows, {}, now)), 2)
+
+    def test_threat_keeps_recent_evidence_from_alternate_coverage(self):
+        now = 1_800_000_000
+        rows = [story("Gateway patches CVE-2099-12345", stamp=now - 60),
+                story("Gateway zero-day CVE-2099-12345", "TWO", stamp=now - 23 * 3600)]
+        view = z.build_view(rows, {}, now)
+        self.assertEqual(len(view), 1)
+        self.assertEqual(z.threat_level(view, now), 5)
+        self.assertEqual(z.threat_level(view, now + 2 * 3600), 3)
+
+    def test_notes_survive_new_guid_and_alternate_coverage(self):
+        now = 1_800_000_000
+        old = story("Gateway security update", stamp=now - 10)
+        updated = dict(old, id="gateway-update")
+        other = story(old["t"], "TWO", stamp=now - 9)
+        for key in (old["l"], z.skey(old)):
+            with self.subTest(key=key):
+                notes = z.keep_notes([updated, other], {key: ["A saved note.", "note-id"]})
+                head, = z.build_view([updated, other], notes, now)
+                self.assertEqual(head["src"], "TWO")
+                self.assertEqual(head["note"], "A saved note.")
+
     def test_wrap_splits_long_words_at_the_column(self):
         width = z.tl(z.F_TEXT, "MMMMM")
         self.assertEqual(z.wrap("left " + "a" * 11 + " end", z.F_TEXT, width),
@@ -116,6 +150,31 @@ class FeedTests(unittest.TestCase):
             z.parse_feed(RSS + b"<broken>", "ONE")
         with patch.object(z, "FEED_BYTES", len(RSS) - 1), self.assertRaises(ValueError):
             z.parse_feed(RSS, "ONE")
+
+    def test_empty_feed_distinguishes_invalid_and_filtered_entries(self):
+        start = RSS.index(b"<item>")
+        end = RSS.index(b"</item>") + len(b"</item>")
+        for entry in (b"", b"<item><title>ISC Stormcast</title></item>",
+                      b"<item><description>No headline supplied.</description></item>"):
+            with self.subTest(entry=entry):
+                self.assertEqual(z.parse_feed(RSS[:start] + entry + RSS[end:], "ONE"), [])
+        invalid = b"<item><guid>empty</guid></item>"
+        with self.assertRaisesRegex(ValueError, "no readable title"):
+            z.parse_feed(RSS[:start] + invalid + RSS[end:], "ONE")
+
+    def test_feed_deadline_rejects_eof_returned_after_timeout(self):
+        chunks = iter((RSS, b""))
+        clock = 0
+
+        def read(_):
+            nonlocal clock
+            data = next(chunks)
+            clock = 1 if data else 31
+            return data
+
+        with patch.object(z.time, "monotonic", side_effect=lambda: clock):
+            with self.assertRaises(TimeoutError):
+                z.parse_feed_stream(read, "ONE", deadline=30)
 
     def test_malformed_tail_after_item_limit(self):
         start, end = RSS.index(b"<item>"), RSS.index(b"</item>") + len(b"</item>")
@@ -221,6 +280,86 @@ class CacheAndAppTests(unittest.TestCase):
         snapshots, _ = z.load_cache()
         self.assertEqual(snapshots["ONE"]["items"][0]["id"], "new")
 
+    def test_clock_correction_keeps_rows_and_allows_a_new_download(self):
+        old = z.publisher_snapshot(ONE, [story("Last good bulletin", stamp=900, id="old")],
+                                   5000, '"v1"', resolved_url=ONE)
+        new = z.publisher_snapshot(ONE, [story("Current bulletin", stamp=950, id="new")],
+                                   1999, '"v2"', resolved_url=ONE)
+        with patch.object(z.time, "time", return_value=6000):
+            z.save_cache({"ONE": old}, {})
+        with patch.object(z.time, "time", return_value=2000):
+            f = z.Fetcher()
+            self.assertEqual(f.items[0]["id"], "old")
+            self.assertEqual(f.snapshots["ONE"]["etag"], "")
+            z.save_cache({"ONE": new}, {})
+            self.assertEqual(z.Fetcher().items[0]["id"], "new")
+
+    def test_validators_are_scoped_to_the_redirected_resource(self):
+        hits = []
+        destination = "/a"
+        payload = b"Root bulletin"
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                hits.append((self.path, self.headers.get("If-None-Match"), self.headers.get("If-Modified-Since")))
+                if self.path == "/start" and destination:
+                    self.send_response(302)
+                    self.send_header("Location", destination)
+                    self.end_headers()
+                    return
+                if self.headers.get("If-None-Match") == '"shared"':
+                    self.send_response(304)
+                    self.end_headers()
+                    return
+                title = payload if self.path == "/start" else self.path.encode()
+                body = RSS.replace(b"Gateway update", title)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("ETag", '"shared"')
+                self.send_header("Last-Modified", "Sun, 06 Dec 2026 12:00:00 GMT")
+                self.end_headers()
+                self.wfile.write(body)
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                base = "http://127.0.0.1:%d" % server.server_port
+                with patch.object(z, "FEEDS", (("ONE", base + "/start"),)):
+                    f = z.Fetcher()
+                    self.assertEqual(f.refresh()[0].items[0]["t"], "/a")
+                    self.assertEqual(f.snapshots["ONE"]["resolved_url"], base + "/a")
+                    f = z.Fetcher()
+                    self.assertIsNone(f.refresh()[0].items)
+                    self.assertEqual(hits[-2], ("/start", None, None))
+                    self.assertEqual(hits[-1], ("/a", '"shared"', "Sun, 06 Dec 2026 12:00:00 GMT"))
+
+                    destination = "/b"
+                    self.assertEqual(f.refresh()[0].items[0]["t"], "/b")
+                    self.assertEqual(hits[-1], ("/b", None, None))
+                    self.assertEqual(f.snapshots["ONE"]["resolved_url"], base + "/b")
+
+                    # Older cache files kept validators but had no record of which URL sent them.
+                    saved = json.loads(self.cache.read_bytes())
+                    del saved["feeds"]["ONE"]["resolved_url"]
+                    self.cache.write_text(json.dumps(saved))
+                    f = z.Fetcher()
+                    self.assertEqual(f.snapshots["ONE"]["items"][0]["t"], "/b")
+                    self.assertEqual(f.refresh()[0].items[0]["t"], "/b")
+                    self.assertEqual(hits[-1], ("/b", None, None))
+                    self.assertIsNone(f.refresh()[0].items)
+
+                    destination = ""
+                    self.assertEqual(f.refresh()[0].items[0]["t"], "Root bulletin")
+                    self.assertEqual(hits[-1], ("/start", None, None))
+                    self.assertEqual(f.snapshots["ONE"]["resolved_url"], base + "/start")
+            finally:
+                server.shutdown()
+                worker.join()
+
     def test_report_and_qr_keep_the_open_story_through_refresh(self):
         old = story("Gateway update", id="a")
         alternate = story(old["t"], "TWO", "https://two.example.test/update", stamp=old["ts"] - 1, id="b")
@@ -252,6 +391,7 @@ class CacheAndAppTests(unittest.TestCase):
 
             def dim(self):
                 self.dimmed = True
+                return True
 
             def restore(self):
                 self.dimmed = False
@@ -282,6 +422,24 @@ class CacheAndAppTests(unittest.TestCase):
         self.assertEqual(app.mode, "main")
         self.assertFalse(light.dimmed)
 
+    def test_failed_idle_dim_leaves_navigation_and_tries_once(self):
+        f = z.Fetcher()
+        f.items = z.build_view([story("First advisory", id="first"),
+                                story("Second advisory", link="https://one.example.test/second", id="second")], {})
+        light = z.NoBacklight()
+        app = z.App(f, light, 0)
+        app.on_key("x", 1)
+        app.on_key("p", 2)
+        now = z.DIM_PLUGGED + 3
+        with patch.object(light, "dim", return_value=False) as dim:
+            app.tick(now)
+            app.tick(now + 1)
+        dim.assert_called_once()
+        self.assertFalse(app.dimmed)
+        before = app.idx
+        app.on_key("x", now + 2)
+        self.assertNotEqual(app.idx, before)
+
     def test_qr_margin_and_large_links(self):
         qr = z.article_qr("https://one.example.test/article")
         self.assertIsNotNone(qr)
@@ -291,6 +449,58 @@ class CacheAndAppTests(unittest.TestCase):
         scale = qr.width // modules
         self.assertGreater(qr.crop((0, 0, 4 * scale, qr.height)).getextrema()[0], 0)
         self.assertIsNone(z.article_qr("https://one.example.test/" + "x" * 3_000))
+
+
+class KeyboardTests(unittest.TestCase):
+    def test_launcher_keyboard_path_is_shared(self):
+        path = "/dev/input/test-launcher-keyboard"
+        with (patch.dict(z.os.environ, {"APPLAUNCH_LINUX_KEYBOARD_DEVICE": path}),
+              patch.object(z.os, "open", return_value=42) as opened,
+              patch.object(z.os, "close") as closed,
+              patch.object(z.fcntl, "ioctl") as ioctl):
+            kb = z.Keyboard()
+            opened.assert_called_once_with(path, z.os.O_RDONLY | z.os.O_NONBLOCK)
+            ioctl.assert_not_called()
+            kb.close()
+            closed.assert_called_once_with(42)
+
+    def test_standalone_keyboard_falls_back_and_grabs(self):
+        with (patch.dict(z.os.environ, {"APPLAUNCH_LINUX_KEYBOARD_DEVICE": ""}),
+              patch.object(z.glob, "glob", return_value=["/sys/class/input/event4/device/name"]),
+              patch.object(z, "read_text", return_value="tca8418 keypad"),
+              patch.object(z.os, "open", side_effect=[FileNotFoundError(), 42]) as opened,
+              patch.object(z.fcntl, "ioctl") as ioctl):
+            kb = z.Keyboard()
+            self.assertEqual(kb.fd, 42)
+            self.assertEqual([call.args[0] for call in opened.call_args_list],
+                             ["/dev/input/cardputer-zero-internal", "/dev/input/event4"])
+            ioctl.assert_called_once_with(42, 0x40044590, 1)
+
+    def test_unreadable_launcher_keyboard_aborts_startup(self):
+        with (patch.dict(z.os.environ, {"APPLAUNCH_LINUX_KEYBOARD_DEVICE": "/dev/input/configured"}),
+              patch.object(z.os, "open", side_effect=PermissionError()) as opened,
+              patch.object(z.fcntl, "ioctl") as ioctl):
+            with self.assertRaisesRegex(RuntimeError, "cannot open CardputerZero keyboard"):
+                z.Keyboard()
+            opened.assert_called_once()
+            ioctl.assert_not_called()
+
+    def test_keyboard_read_handles_help_and_idle_then_fails_on_device_loss(self):
+        with (patch.dict(z.os.environ, {"APPLAUNCH_LINUX_KEYBOARD_DEVICE": "/dev/input/configured"}),
+              patch.object(z.os, "open", return_value=42)):
+            kb = z.Keyboard()
+        help_press = struct.pack("llHHi", 0, 0, 1, 138, 1)
+        enter_press = struct.pack("llHHi", 0, 0, 1, 28, 1)
+        with patch.object(z.os, "read", side_effect=[
+            BlockingIOError(), help_press[:5], help_press[5:] + enter_press, OSError("device lost"), b"",
+        ]):
+            self.assertEqual(kb.read(), [])
+            self.assertEqual(kb.read(), [])
+            self.assertEqual(kb.read(), ["f1", "enter"])
+            with self.assertRaisesRegex(OSError, "device lost"):
+                kb.read()
+            with self.assertRaisesRegex(OSError, "keyboard disconnected"):
+                kb.read()
 
 
 class DisplayTests(unittest.TestCase):
