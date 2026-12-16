@@ -48,7 +48,7 @@ Use [app-builder.json](../app-builder.json) for the listing. The source URL is [
 
 Use the [256×256 icon](../store/icon.png) and the six [320×170 screenshots](../store/screenshots/) in manifest order. The Store takes the original PNGs.
 
-For the [first release](https://github.com/CardputerZero/packages/blob/main/.github/workflows/process-web-submission.yml#L492-L546), attach a short video of the app running on a real CardputerZero to the Store review pull request. A phone recording can show the launcher, a headline, the report, both QR codes and the return to APPLaunch.
+For the [first release](https://github.com/CardputerZero/packages/blob/main/.github/workflows/process-web-submission.yml#L492-L546), attach a short video of the app running on a real CardputerZero to the Store review pull request. Start filming on a headline with a `+1` so the boot screen's network addresses stay out of the clip. Press Enter twice to show the report and QR code, then X for the second publisher. Press Esc twice to return to the headline, B to pet Nib and Q to show the launcher again.
 
 ## Checks for 0.4.0-1
 
@@ -56,4 +56,8 @@ All 69 tests passed on macOS and in a 512 MB Debian 13 ARM64 container. The Debi
 
 Two refreshes reached all nine publishers. The sample contained 90 articles, 79 in the reading window and 72 grouped headlines. The first headline matched the newest eligible timestamp. ZBar decoded all 79 links from the rendered screens. A simulated RGB565 framebuffer matched the full image across 635 writes.
 
-The Store's [listing](https://github.com/CardputerZero/packages/blob/main/.github/scripts/store_meta_policy.py) and [install path](https://github.com/CardputerZero/packages/blob/main/.github/scripts/install_path_policy.py) checks passed locally. The Store checks name and share code availability again at submission. The physical keyboard, LCD, brightness and launcher checks above still require the device.
+On a CardputerZero running Gh0st OS 0.7.1, all 69 tests passed. Building [the same commit](https://github.com/jeffctl/zeroday/commit/ad750bdfeb8f558d753e6028c49afa5822618935) on the device produced a byte-for-byte match for the release package. The reader loaded a copy of the original cache, refreshed all nine feeds and put the newest eligible story first. ZBar decoded all 79 links on the device. After installation, `zeroday --shots` rendered 14 screens. Both help pages matched the images in the README.
+
+Those checks ran over SSH with the backlight off. The physical key presses, LCD readability, brightness controls and return to the launcher still need a hands-on check.
+
+The Store's [listing](https://github.com/CardputerZero/packages/blob/main/.github/scripts/store_meta_policy.py) and [install path](https://github.com/CardputerZero/packages/blob/main/.github/scripts/install_path_policy.py) checks passed locally. The Store checks name and share code availability again at submission.
