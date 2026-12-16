@@ -34,7 +34,9 @@ One [regression test](dev/logic_test.py) starts at 12:11:50 with a full cache an
 
 ## Install on the CardputerZero
 
-For the Debian package, follow the [build and install guide](packaging/STORE.md). To install from source on Debian 13 with APPLaunch, run the following on the device.
+[Download the latest ZeroDay release](https://github.com/jeffctl/zeroday/releases/latest) for the Debian package, SHA-256 checksum and install command. If you're switching from a source install, follow the [migration steps](packaging/STORE.md#check-the-release-on-a-cardputerzero) to avoid a second launcher icon.
+
+To install from source on Debian 13 with APPLaunch, run the following on the device.
 
 ```sh
 sudo apt install ca-certificates git python3-pil python3-qrcode fonts-dejavu-mono
