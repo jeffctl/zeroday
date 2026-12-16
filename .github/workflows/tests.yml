@@ -18,7 +18,7 @@ jobs:
       - name: Install test dependencies
         run: |
           apt-get update -qq
-          apt-get install -y --no-install-recommends ca-certificates git fonts-dejavu-mono python3-pil python3-qrcode shellcheck
+          apt-get install -y --no-install-recommends ca-certificates git fonts-dejavu-mono python3-pil python3-qrcode shellcheck zbar-tools
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -26,6 +26,18 @@ jobs:
         run: |
           python3 -B dev/logic_test.py
           shellcheck install.sh packaging/build-deb.sh
+      - name: Render the offline demo and check the article link
+        run: |
+          preview=$(mktemp -d)
+          python3 -B dev/demo.py "$preview"
+          for asset in zeroday.gif ink.gif keys.png display.png catchup.png saved.png; do
+            test -s "$preview/docs/$asset"
+            test -s "docs/$asset"
+          done
+          article=$(python3 -B -c 'from dev.demo import SAMPLE; print(SAMPLE[0][3])')
+          for image in store/screenshots/qr.png "$preview/store/screenshots/qr.png"; do
+            test "$(zbarimg --quiet --raw "$image")" = "$article"
+          done
       - name: Check staged install and removal
         run: |
           stage=$(mktemp -d)
@@ -48,8 +60,14 @@ jobs:
           test "$#" -eq 1
           test "$(dpkg-deb --field "$1" Architecture)" = all
           version=$(dpkg-deb --field "$1" Version)
+          test "$version" = "$(python3 -c 'import json; print(json.load(open("app-builder.json"))["version"])')"
           apt-get install -y --no-install-recommends "$1"
+          cmp zeroday.py /usr/share/zeroday/zeroday.py
+          cmp icon.png /usr/share/APPLaunch/share/images/zeroday-store.png
+          grep -Fxq 'Exec=/usr/bin/zeroday' /usr/share/APPLaunch/applications/zeroday-store.desktop
           test "$(runuser -u nobody -- zeroday --version)" = "ZeroDay ${version%-*}"
           apt-get remove -y zeroday
           test ! -e /usr/bin/zeroday
           test ! -e /usr/share/APPLaunch/applications/zeroday-store.desktop
+          test ! -e /usr/share/APPLaunch/share/images/zeroday-store.png
+          test ! -e /usr/share/zeroday/zeroday.py

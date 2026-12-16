@@ -2,6 +2,7 @@
 """RSS reader for the M5Stack CardputerZero."""
 import fcntl
 import glob
+import hashlib
 import html
 import http.client
 import io
@@ -26,16 +27,19 @@ import xml.etree.ElementTree as ET
 from collections import Counter, namedtuple
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 W, H = 320, 170
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 BUDDY = "NIB"                     # rename your buddy here
 CACHE_DIR = os.path.expanduser("~/.cache/zeroday")
 CACHE_FILE = os.path.join(CACHE_DIR, "headlines.json")
 LOG_FILE = os.path.join(CACHE_DIR, "zeroday.log")
 CONF_FILE = os.path.expanduser("~/.config/zeroday.json")
+SAVED_FILE = os.path.expanduser("~/.local/share/zeroday/saved.json")
+SAVED_LIMIT = 20
 
 REFRESH = 15 * 60                 # fetch the feeds this often (seconds)
 DAY = 86400
@@ -59,7 +63,7 @@ FEEDS = (  # (tag shown on screen, url)
     ("THE REGISTER", "https://www.theregister.com/security/headlines.atom"),
 )
 PER_FEED, MAX_ITEMS = 12, 90
-UA = "Mozilla/5.0 (X11; Linux aarch64) ZeroDay-RSS/0.1"
+UA = f"Mozilla/5.0 (X11; Linux aarch64) ZeroDay-RSS/{VERSION}"
 
 # ---------------------------------------------------------------------------
 # look
@@ -75,8 +79,9 @@ RED = (255, 64, 86)
 ORANGE = (255, 130, 50)
 CYAN = (80, 220, 255)
 PINK = (255, 120, 180)
-SPARK = (232, 125, 82)    # nib's spark
-SPARK_HI = (255, 184, 136)
+NIB_LABEL = (232, 125, 82)
+SPARK = (32, 102, 255)    # Codex blue on Nib's laptop
+SPARK_HI = (69, 193, 255)
 FACE_DARK, FACE_GLOW = (2, 3, 5), (5, 30, 14)
 
 FONT_DIRS = ("/usr/share/fonts/truetype/dejavu", "/usr/share/APPLaunch/share/font")
@@ -280,7 +285,7 @@ FEED_TIMEOUT = 10
 FEED_BODY_TIMEOUT = 30
 FEED_WORKERS = 2
 TITLE_LIMIT, LINK_LIMIT, ID_LIMIT, SUMMARY_LIMIT = 512, 4096, 4096, 700
-FeedResult = namedtuple("FeedResult", "items etag modified checked resolved_url", defaults=(None, ""))
+FeedResult = namedtuple("FeedResult", "items etag modified checked resolved_url recheck_at", defaults=(None, "", 0))
 
 
 def clean(s):
@@ -367,6 +372,8 @@ def feed_entry(el, tag, base, ns):
 class FeedParser:
     def __init__(self, tag, url):
         self.tag, self.url = tag, url
+        self.now = time.time()
+        self.recheck_at = 0
         self.path, self.items = [], []
         self.nodes, self.channels = 0, 0
         self.fields, self.nonblank_fields = set(), set()
@@ -410,10 +417,9 @@ class FeedParser:
 
         if path == self.entry_path:
             self.saw_entry = True
-            if len(self.items) < PER_FEED:
-                self.entry = ET.TreeBuilder()
-                parent_base = self.root_base if self.ns == RSS1 else self.channel_base
-                self.entry_base = urllib.parse.urljoin(parent_base, attrs.get(XML_BASE, ""))
+            self.entry = ET.TreeBuilder()
+            parent_base = self.root_base if self.ns == RSS1 else self.channel_base
+            self.entry_base = urllib.parse.urljoin(parent_base, attrs.get(XML_BASE, ""))
         if self.entry is not None:
             self.entry.start(name, attrs)
 
@@ -432,7 +438,18 @@ class FeedParser:
                 if row is not None:
                     self.valid_entry = True
                     if row["t"] and not SKIP_TITLE.match(row["t"]):
+                        # A feed can be oldest first or have pinned posts. Bound the
+                        # retained list without assuming anything about XML order.
                         self.items.append(row)
+                        kept = merge(self.items, self.now)[:PER_FEED]
+                        # A scheduled article outside the cache can become the lead
+                        # without changing the publisher's ETag.
+                        if len(kept) < len(self.items):
+                            for item in self.items:
+                                stamp = item["ts"]
+                                if stamp > self.now and item not in kept:
+                                    self.recheck_at = min(self.recheck_at or stamp, stamp)
+                        self.items = kept
                 self.entry = None
         if self.active_field == name and len(self.path) == len(self.channel_path) + 1:
             self.active_field = None
@@ -450,27 +467,30 @@ class FeedParser:
             raise ValueError("empty feed has blank channel metadata")
         return self.items
 
+    def parse(self, read, content_length=None, deadline=None):
+        parser = ET.XMLParser(target=self)
+        if content_length is not None and not 0 <= content_length <= FEED_BYTES:
+            raise ValueError("feed exceeds body size limit")
+        received = 0
+        while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("feed body timed out")
+            chunk = read(min(FEED_READ, FEED_BYTES - received + 1))
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("feed body timed out")
+            received += len(chunk)
+            if received > FEED_BYTES:
+                raise ValueError("feed exceeds body size limit")
+            if not chunk:
+                break
+            parser.feed(chunk)
+        if content_length is not None and received != content_length:
+            raise ValueError("incomplete feed body")
+        return parser.close()
+
 
 def parse_feed_stream(read, tag, url="", content_length=None, deadline=None):
-    parser = ET.XMLParser(target=FeedParser(tag, url))
-    if content_length is not None and not 0 <= content_length <= FEED_BYTES:
-        raise ValueError("feed exceeds body size limit")
-    received = 0
-    while True:
-        if deadline is not None and time.monotonic() >= deadline:
-            raise TimeoutError("feed body timed out")
-        chunk = read(min(FEED_READ, FEED_BYTES - received + 1))
-        if deadline is not None and time.monotonic() >= deadline:
-            raise TimeoutError("feed body timed out")
-        received += len(chunk)
-        if received > FEED_BYTES:
-            raise ValueError("feed exceeds body size limit")
-        if not chunk:
-            break
-        parser.feed(chunk)
-    if content_length is not None and received != content_length:
-        raise ValueError("incomplete feed body")
-    return parser.close()
+    return FeedParser(tag, url).parse(read, content_length, deadline)
 
 
 def parse_feed(data, tag, url=""):
@@ -521,11 +541,11 @@ def fetch_feed(tag, url, etag="", modified="", resolved_url=None):
                 raise ValueError("unexpected feed HTTP status %s" % response.status)
             checked = time.time()
             length = response.headers.get("Content-Length")
-            items = parse_feed_stream(response.read1, tag, response.url,
-                                      int(length) if length is not None and not response.chunked else None,
-                                      time.monotonic() + FEED_BODY_TIMEOUT)
+            feed = FeedParser(tag, response.url)
+            items = feed.parse(response.read1, int(length) if length is not None and not response.chunked else None,
+                               time.monotonic() + FEED_BODY_TIMEOUT)
             return FeedResult(items, header_value(response.headers.get("ETag")),
-                              header_value(response.headers.get("Last-Modified")), checked, response.url)
+                              header_value(response.headers.get("Last-Modified")), checked, response.url, feed.recheck_at)
     except urllib.error.HTTPError as error:
         with error:
             if error.code != 304 or not validators or error.url != validator_url:
@@ -565,9 +585,10 @@ def fetch_all(requests):
     return responses
 
 
-def merge(lists):
+def merge(rows, now):
+    """Keep the newest copy per publisher. Out-of-window rows only fill spare slots."""
     items, seen = [], set()
-    for it in sorted((i for lst in lists for i in lst), key=lambda i: -i["ts"]):
+    for it in sorted(rows, key=lambda i: (not visible_story(i, now), -i["ts"])):
         keys = {(it["src"], kind, value) for kind, value in (("id", it.get("id")), ("link", it["l"])) if value}
         if seen.isdisjoint(keys):
             items.append(it)
@@ -634,13 +655,11 @@ def cluster(items):
         ta, tb = items[a]["ts"], items[b]["ts"]
         if ta and tb and abs(ta - tb) > 2 * DAY:
             return 0.0
-        if roundup[a] != roundup[b] or (cves[a] and cves[b] and cves[a].isdisjoint(cves[b])):
+        if roundup[a] != roundup[b]:
             return 0.0
         if items[a]["l"] and items[a]["l"] == items[b]["l"]:
             return 1.0
         if ta and tb and titles[a] == titles[b]:
-            if bulletin_ids[a] and bulletin_ids[b] and bulletin_ids[a] != bulletin_ids[b]:
-                return 0.0
             return 1.0
         if roundup[a]:
             return 0.0
@@ -658,12 +677,18 @@ def cluster(items):
         named = any(df[w] <= 6 and w not in GENERIC for w in caps[a] & caps[b])
         return cov if cov >= 0.75 or (named and cov >= need) else 0.0
 
+    def conflict(a, b):
+        if cves[a] and cves[b]:
+            return cves[a].isdisjoint(cves[b])
+        return bool(bulletin_ids[a] and bulletin_ids[b] and bulletin_ids[a] != bulletin_ids[b])
+
     groups = []
     for i in range(n):
         best, best_cov = None, 0.0
         src = items[i]["src"]
         for members, sources in groups:
-            if src in sources or any(cves[i] and cves[j] and cves[i].isdisjoint(cves[j]) for j in members):
+            # An article without an ID must not bridge two different bulletins.
+            if src in sources or any(conflict(i, j) for j in members):
                 continue
             coverage = same(i, members[0], 0.4)
             if not coverage:
@@ -732,13 +757,13 @@ CATS = (
 CAT = {c[0]: c for c in CATS}
 
 LINES = {
-    "0day": ["patch tonight, not tomorrow.", "exploited in the wild. don't wait on this one.",
+    "0day": ["which versions are affected?", "let's read the vendor advisory.",
              "zero-day. scariest two words in infosec.", "red alert. check if you run this.",
-             "no patch yet? turn it off if you can.", "zero days since the last zero-day.",
-             "the bad guys found it first. again.", "update. now. i'll wait."],
-    "exploit": ["being exploited right now. patch it.", "attackers are already on this one.",
-                "exploited = not theoretical anymore.", "this went from 'oops' to 'uh oh' fast.",
-                "the exploit is out. the clock is ticking.", "internet-facing? patch it first."],
+             "is there a fix yet?", "zero days since the last zero-day.",
+             "my coffee just got cold.", "press enter. let's read it."],
+    "exploit": ["when did they first see it?", "check the dates on this one.",
+                "what did the logs show?", "this went from 'oops' to 'uh oh' fast.",
+                "i want the timeline.", "which systems were affected?"],
     "ransom": ["ransomware again. offline backups win.", "test your backups. restore one for real.",
                "pay the ransom? nah. backups, friend.", "files locked, coffee spilled, bad day.",
                "3-2-1 backups. say it with me.", "ransomware gangs never take a day off.",
@@ -790,6 +815,15 @@ LINES = {
            "spicy. press enter for the full story.", "tell me more, internet.",
            "this one's a rabbit hole. go in?", "infosec never gets boring."],
 }
+# A revision under the same article ID can change the tag. The cache also
+# contains older lines that asserted exploitation without evidence.
+NOTE_CATEGORY = {line: category for category, lines in LINES.items() if category for line in lines}
+RETIRED_NOTES = {
+    "exploited in the wild. don't wait on this one.", "the bad guys found it first. again.",
+    "being exploited right now. patch it.", "attackers are already on this one.",
+    "exploited = not theoretical anymore.", "the exploit is out. the clock is ticking.",
+}
+
 # lines built from the headline itself. {x} = the company / product it names, {n} = a big number in it
 TPL_BAD = ["{x}, again? someone get them a coffee.", "thoughts and patches to the {x} folks.",
            "if you use {x}, today's update day.", "{x} is having a week.", "adding {x} to my threat diary.",
@@ -962,7 +996,8 @@ def assign_notes(items, notes):
         k = skey(it)
         v = next((notes[key] for row in (it, *it["alts"])
                   for key in (skey(row), link_key(row), row["l"] or row["t"]) if key in notes), None)
-        if not (isinstance(v, list) and len(v) == 2):
+        if (not isinstance(v, list) or len(v) != 2 or v[1] in RETIRED_NOTES
+                or NOTE_CATEGORY.get(v[1], it["cat"]) != it["cat"]):
             cands = [c for c in note_candidates(it) if len(wrap(c[1], F_TEXT, width)) <= 2] or \
                 [(t, t, 1) for t in LINES[None]]
             least = min(used[c[0]] for c in cands)
@@ -981,7 +1016,7 @@ def visible_story(it, now):
 def build_view(raw, notes, now=None):
     now = time.time() if now is None else now
     recent = (it for it in raw if visible_story(it, now))
-    items = cluster([dict(it) for it in merge((recent,))])[:MAX_ITEMS]
+    items = cluster([dict(it) for it in merge(recent, now)])[:MAX_ITEMS]
     for it in items:
         categorize(it)
         for alt in it["alts"]:
@@ -1057,9 +1092,10 @@ def cache_row(row, tag):
     return keep
 
 
-def publisher_snapshot(url, items, checked=0, etag="", modified="", downloaded=None, resolved_url=""):
+def publisher_snapshot(url, items, checked=0, etag="", modified="", downloaded=None, resolved_url="", recheck_at=0):
     return {"url": url, "items": items, "checked": checked, "etag": etag, "modified": modified,
-            "downloaded": checked if downloaded is None else downloaded, "resolved_url": resolved_url}
+            "downloaded": checked if downloaded is None else downloaded, "resolved_url": resolved_url,
+            "recheck_at": recheck_at}
 
 
 def raw_rows(snapshots):
@@ -1082,17 +1118,24 @@ def load_cache():
             if not isinstance(entry, dict) or entry.get("url") != url or not isinstance(entry.get("items"), list):
                 continue
             rows = [cache_row(row, tag) for row in entry["items"][:PER_FEED]]
-            if None in rows or len(entry["items"]) > PER_FEED or not valid_snapshot_times(entry, now):
+            # Older releases stopped at the first 12 entries. Keep those for
+            # offline use, but a 304 cannot recover articles beyond that cutoff.
+            truncated = len(rows) == PER_FEED and (data.get("feed_order") != "newest" or "recheck_at" not in entry)
+            recheck_at = entry.get("recheck_at", 0)
+            if (truncated or None in rows or len(entry["items"]) > PER_FEED
+                    or not valid_snapshot_times(entry, now) or not valid_stamp(recheck_at)):
                 snapshots[tag] = publisher_snapshot(url, [row for row in rows if row is not None])
             else:
                 resolved_url = entry.get("resolved_url", "")
                 if not valid_text(resolved_url, LINK_LIMIT) or not clean_link(resolved_url):
                     resolved_url = ""
                 snapshots[tag] = publisher_snapshot(url, rows, entry["checked"], header_value(entry.get("etag")),
-                                                     header_value(entry.get("modified")), entry["downloaded"], resolved_url)
+                                                     header_value(entry.get("modified")), entry["downloaded"],
+                                                     resolved_url, recheck_at)
     elif "schema" not in data and isinstance(data.get("items"), list):
         for tag, url in FEEDS:
-            rows = [row for item in data["items"] if (row := cache_row(item, tag)) is not None][:PER_FEED]
+            valid = (row for item in data["items"] if (row := cache_row(item, tag)) is not None)
+            rows = merge(valid, now)[:PER_FEED]
             if rows:
                 snapshots[tag] = publisher_snapshot(url, rows)
     else:
@@ -1147,7 +1190,7 @@ def save_cache(snapshots, notes):
                 if previous is None or (entry["downloaded"], entry["checked"]) >= (
                         previous["downloaded"], previous["checked"]):
                     saved[tag] = entry
-            write_json(CACHE_FILE, {"schema": CACHE_SCHEMA, "feeds": saved,
+            write_json(CACHE_FILE, {"schema": CACHE_SCHEMA, "feed_order": "newest", "feeds": saved,
                                     "notes": keep_notes(raw_rows(saved), saved_notes | notes)}, CACHE_BYTES)
     except (OSError, ValueError) as e:
         log("cache", e)
@@ -1160,6 +1203,50 @@ def story_keys(item):
         if row["l"]:
             keys.add(link_key(row))
     return keys
+
+
+def story_ids(item):
+    # Remember one previous lineup without copying all the URLs into settings.
+    return {hashlib.sha256(key.encode()).hexdigest() for key in story_keys(item)}
+
+
+def load_saved(path):
+    try:
+        groups = read_json(path, CACHE_BYTES)
+    except FileNotFoundError:
+        return []
+    if not isinstance(groups, list) or len(groups) > SAVED_LIMIT:
+        raise ValueError("invalid saved list")
+    items = []
+    for group in groups:
+        if not isinstance(group, list) or not 1 <= len(group) <= len(FEEDS):
+            raise ValueError("invalid saved group")
+        rows = []
+        for raw in group:
+            if not isinstance(raw, dict) or not valid_text(raw.get("src"), 64):
+                raise ValueError("invalid saved publisher")
+            row = cache_row(raw, raw["src"])
+            if row is None:
+                raise ValueError("invalid saved article")
+            rows.append(categorize(row))
+        # Saved copies stay readable after the seven-day live window.
+        head = rows[0]
+        head.update(alts=rows[1:], n=len(rows))
+        items.append(head)
+    assign_notes(items, {})
+    return items
+
+
+def save_stories(path, items):
+    groups = []
+    for item in items:
+        group = []
+        for row in (item, *item["alts"]):
+            raw = {k: row[k] for k in ("src", "t", "l", "ts", "id") if k in row}
+            raw["s"] = row.get("s", "")
+            group.append(raw)
+        groups.append(group)
+    write_json(path, groups, CACHE_BYTES)
 
 
 class Fetcher(threading.Thread):
@@ -1203,7 +1290,7 @@ class Fetcher(threading.Thread):
             now = time.time()
             for tag, url in FEEDS:
                 entry = old.get(tag, {})
-                if not valid_snapshot_times(entry, now):
+                if not valid_snapshot_times(entry, now) or 0 < entry.get("recheck_at", 0) <= now:
                     entry = {}
                 requests.append((tag, url, entry.get("etag", ""), entry.get("modified", ""),
                                  entry.get("resolved_url", "")))
@@ -1217,8 +1304,9 @@ class Fetcher(threading.Thread):
                 rows = old[tag]["items"] if response.items is None else response.items
                 checked = min(response.checked, now) if response.checked is not None else now
                 downloaded = old[tag]["downloaded"] if response.items is None else checked
+                recheck_at = old[tag]["recheck_at"] if response.items is None else response.recheck_at
                 snapshots[tag] = publisher_snapshot(url, rows, checked, response.etag, response.modified,
-                                                    downloaded, response.resolved_url)
+                                                    downloaded, response.resolved_url, recheck_at)
 
             raw = raw_rows(snapshots)
             visible = [row for row in raw if visible_story(row, now)]
@@ -1323,6 +1411,8 @@ class Nib:
         sc = mix(SPARK, SPARK_HI, 0.5 + 0.5 * math.sin(t * 2.4))
         for x, y in self.spark:
             d.rectangle([x * s, y * s, x * s + s - 1, y * s + s - 1], fill=sc)
+        # One icy pixel catches the light at the top of the blue splat.
+        d.rectangle([7 * s, 14 * s, 8 * s - 1, 15 * s - 1], fill=mix(sc, INK, 0.65))
         pts, col = eye_pixels(mood, t, glance, tint)
         if s >= 3:
             halo = mix(col, BLACK, 0.7)
@@ -1336,6 +1426,102 @@ class Nib:
 def draw_heart(d, x, y, col, s=2):
     for hx, hy in HEART:
         d.rectangle([x + hx * s, y + hy * s, x + hx * s + s - 1, y + hy * s + s - 1], fill=col)
+
+
+# ---------------------------------------------------------------------------
+# Ink drops by for Schneier's Friday Squid Blogging posts.
+INK_PET = "two pets. one key.\nwe like you."
+INK_COLORS = {"p": PINK, "d": (202, 63, 124), "l": (255, 190, 217), "w": (255, 246, 250),
+              "o": (81, 28, 64), "a": (155, 45, 97), "g": (34, 12, 38)}
+INK_ART = (
+    "......o......",
+    ".....opo.....",
+    "....olppo....",
+    "...olllppo...",
+    "..olwlpppdo..",
+    ".olwlpppppdo.",
+    "olllpppppppdo",
+    "oooppppppdooo",
+    "..oppppppdo..",
+    "..oppppppdo..",
+    "..odppppdao..",
+    "...oddddao...",
+)
+INK_ARMS = (
+    ("..opopopopo..", ".opo.p.p.opo.", ".oo.po.op.oo.", "....o...o...."),
+    ("..opopopopo..", "..po.p.p.op..", ".oo..o.o..oo.", ".p.........p."),
+    ("..opopopopo..", "..po.p.p.op..", "..o.op.po.o..", "...o.....o..."),
+)
+
+
+@lru_cache(maxsize=18)
+def ink_sprite(arms, eyes, leaving):
+    sprite = Image.new("RGBA", (13, 16))
+    put = sprite.putpixel
+    for y, row in enumerate(INK_ART + INK_ARMS[arms]):
+        for x, pixel in enumerate(row):
+            if pixel != ".":
+                put((x, y), INK_COLORS[pixel])
+    for x in (4, 8):
+        if eyes == "happy":
+            put((x, 7), INK_COLORS["g"])
+            put((x - 1, 8), INK_COLORS["g"])
+            put((x + 1, 8), INK_COLORS["g"])
+        elif eyes == "blink":
+            put((x, 8), INK_COLORS["g"])
+            put((x + 1, 8), INK_COLORS["g"])
+        else:
+            for y in (7, 8):
+                put((x - 1, y), INK_COLORS["w"])
+                put((x, y), INK_COLORS["g"])
+        put((x + (1 if x > 5 else -1), 9), INK_COLORS["l"])
+    put((6, 9), INK_COLORS["a"])
+    if leaving:
+        sprite = sprite.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    return sprite.resize((26, 32), Image.Resampling.NEAREST)
+
+
+def draw_ink(img, d, elapsed, remaining, pet_left, short_title):
+    def ease(t):
+        return (1 - math.cos(math.pi * max(0, min(1, t)))) / 2
+
+    if elapsed < 0 or remaining <= 0:
+        return
+    # Swim below three lines of text. On longer stories, peek over the laptop.
+    leaving = remaining < 3.4
+    approach = ease((elapsed - 0.7) / 2.9)
+    depart = ease((2.7 - remaining) / 2.7)
+    rest = ease((elapsed - 3.6) / 0.7) - ease((3.4 - remaining) / 0.7)
+    happy = pet_left > 0
+    hop = 0
+    if happy:
+        age = 2.6 - pet_left
+        hop = 11 * max(0, 1 - age * 1.1) * abs(math.sin(age * math.pi * 2.2))
+    bob = math.sin(elapsed * math.tau * 0.87)
+    if short_title:
+        x = round(326 - 255 * (approach - depart) - 9 * rest)
+        y = round(81.5 - 21.5 * rest + (0.5 + rest) * bob - hop * rest)
+        if 0 < approach < 1 or 0 < depart < 1:
+            for j in range(3):
+                p = (elapsed * 1.35 + 0.33 * j) % 1
+                bx = x + (-8 - int(p * 21) if leaving else 30 + int(p * 21))
+                by = y + 21 - round(p * 21) + j * 2
+                if 99 < bx < 315 and by >= 83:
+                    r = 1 + round(1.2 * p)
+                    d.ellipse((bx - r, by - r, bx + r, by + r), outline=mix(CYAN, BLACK, p * 0.85))
+    else:
+        x = 62
+        y = round(95 - 35 * min(ease((elapsed - 1.6) / 1.5), ease(remaining / 1.5)) + bob - hop)
+    if x >= W or y >= 95:
+        return
+    eyes = "happy" if happy else "blink" if elapsed % 2.3 < 0.12 else "open"
+    sprite = ink_sprite((0, 1, 2, 1)[int(elapsed * 6) % 4], eyes, leaving)
+    if not short_title and y + sprite.height > 95:
+        sprite = sprite.crop((0, 0, sprite.width, 95 - y))
+    img.paste(sprite, (x, y), sprite)
+    if happy and x <= 65:
+        p = 1 - pet_left / 2.6
+        draw_heart(d, 77 + round(4 * math.sin(elapsed * math.tau)), y - 5 - round(26 * p), mix(PINK, BLACK, p * p))
 
 
 # ---------------------------------------------------------------------------
@@ -1621,7 +1807,7 @@ class Keyboard:
             k = self.SPECIAL.get(code) or self.LETTERS.get(code)
             if code == 53 and self.shifts:
                 k = "?"
-            if k:
+            if k and not (val == 2 and k in ("a", "i", "l", "m")):
                 keys.append(k)
         return keys
 
@@ -1732,7 +1918,7 @@ def article_qr(link):
 
 
 class App:
-    def __init__(self, fetcher, backlight, now):
+    def __init__(self, fetcher, backlight, now, saved_path=None):
         self.f = fetcher
         self.bl = backlight
         self.rnd = random.Random()
@@ -1743,7 +1929,24 @@ class App:
         self.advance_at = now
         self.lay, self.note_lines = None, []
         self.paused = False
+        self.latest_pending = False
         self.conf = load_conf()
+        previous = self.conf.get("previous")
+        self.previous = (set(previous) if isinstance(previous, list) and previous
+                         and all(isinstance(s, str) for s in previous) else None)
+        self.greeted = self.previous is None
+        self.welcome_until = 0
+        self.saved_path = saved_path
+        try:
+            self.saved = load_saved(saved_path) if saved_path is not None else []
+        except (OSError, ValueError, RecursionError) as error:
+            log("saved list", error)
+            self.saved = None
+        self.live, self.away = [], []
+        self.collection = self.return_story = None
+        self.ink = False
+        self.saved_index = None
+        self.help_page = 0
         self.scan = bool(self.conf.get("scanlines", False))     # off by default: they streak small text
         self.dimmed = False                                     # idle-dimmed (news keeps going)
         self.dim_attempted = False
@@ -1771,6 +1974,92 @@ class App:
     def cur(self):
         return self.items[self.idx] if self.items else None
 
+    def save_session(self):
+        if self.live:
+            previous = sorted(set().union(*(story_ids(it) for it in self.live)))
+            if previous != self.conf.get("previous"):
+                self.conf["previous"] = previous
+                save_conf(self.conf)
+
+    def open_collection(self, name, now):
+        if self.collection == name:
+            name = None
+        if name is None:
+            self.collection = None
+            self.lay = None
+            self.select_live(self.return_story, now)
+            self.return_story = None
+            return
+        rows = self.away if name == "new" else self.saved
+        if not rows:
+            if name == "new":
+                self.banner = "NO NEW STORIES"
+            else:
+                self.banner = "LIST ERROR" if rows is None else "M: SAVE A STORY"
+            self.banner_until = now + 2.5
+            return
+        if not self.collection:
+            self.return_story = self.cur()
+        self.collection = name
+        # Keep this pass stable even if a new feed arrives during a report.
+        self.items = rows
+        self.welcome_until = self.banner_until = 0
+        self.show(0, now, glitchy=False)
+
+    @property
+    def marked(self):
+        return self.saved_index is not None
+
+    def find_saved(self, item):
+        if not self.saved or item is None:
+            return None
+        if self.collection == "saved":
+            return self.idx
+        # A refresh may merge two bookmarks. Prefer the exact lead and
+        # keep every other saved copy until it is removed individually.
+        lead, keys = skey(item), story_keys(item)
+        match = None
+        for i, saved in enumerate(self.saved):
+            if skey(saved) == lead:
+                return i
+            if match is None and not keys.isdisjoint(story_keys(saved)):
+                match = i
+        return match
+
+    def toggle_saved(self, now):
+        it = self.cur()
+        if it is None:
+            return
+        self.banner_until = now + 2.5
+        if self.saved is None:
+            self.banner = "LIST ERROR"
+            return
+        removing = self.marked
+        if removing:
+            saved = self.saved.copy()
+            saved.pop(self.saved_index)
+        elif len(self.saved) >= SAVED_LIMIT:
+            self.banner = "LIST FULL"
+            return
+        else:
+            saved = [it, *self.saved]
+        try:
+            if self.saved_path is not None:
+                save_stories(self.saved_path, saved)
+        except (ValueError, OSError) as error:
+            log("save story", error)
+            self.banner = "SAVE ERROR"
+            return
+        self.saved = saved
+        self.banner = "REMOVED" if removing else "SAVED  L: LIST"
+        if self.collection != "saved":
+            self.saved_index = self.find_saved(it)
+        elif saved:
+            self.items = saved
+            self.show(min(self.idx, len(saved) - 1), now, glitchy=False)
+        else:
+            self.open_collection(None, now)
+
     def sync(self, now):
         if self.f.version == self.version:
             return
@@ -1779,11 +2068,26 @@ class App:
             items, new = self.f.items, self.f.new
             self.f.new = 0
         cur = self.cur()
-        self.items = items
+        # New coverage of an existing group can lead the feed even when new == 0.
+        if items and self.live:
+            lead, old = items[0], self.live[0]
+            if lead["ts"] > old["ts"] or (lead["ts"] == old["ts"] and skey(lead) != skey(old)):
+                self.latest_pending = True
+                self.ticker_x = 0.0
+        self.live = items
+        if self.previous is None and items:
+            self.previous = set().union(*(story_ids(it) for it in items))
+        self.away = [it for it in items if self.previous.isdisjoint(story_ids(it))]
         self.threat = threat_level(items, time.time())
         self.ticker = build_ticker(items) if items else None
+        if self.collection:
+            return
         if new and cur:
             self.banner, self.banner_until = "INCOMING: %d NEW" % new, now + 6
+        self.select_live(cur, now)
+
+    def select_live(self, cur, now):
+        self.items = items = self.live
         selected_story = self.report_sources[0] if self.report_sources else cur
         selected = skey(selected_story) if selected_story else None
         previous_keys = story_keys(selected_story) if selected_story else set()
@@ -1803,11 +2107,16 @@ class App:
         self.seen, self.unread = seen, unread
         if unread:
             self.all_seen = False
+        follow_latest = self.latest_pending and not self.paused
+        if follow_latest:
+            keep = 0
         self.idx = keep
         current = self.cur()
+        self.saved_index = self.find_saved(current)
         if current is None:
             self.lay = None
-        elif cur is None or skey(current) != skey(cur) or current["t"] != cur["t"]:
+            self.ink = self.latest_pending = False
+        elif self.lay is None or follow_latest or cur is None or skey(current) != skey(cur) or current["t"] != cur["t"]:
             if self.mode == "main":
                 self.show(keep, now, glitchy=False)
             else:
@@ -1817,12 +2126,21 @@ class App:
         if not self.items:
             return
         self.idx = i % len(self.items)
+        if self.idx == 0 and not self.collection:
+            self.latest_pending = False
+        if self.away and not self.greeted and not self.collection:
+            self.welcome_until, self.greeted = now + 10, True
         it = self.items[self.idx]
+        self.saved_index = self.find_saved(it)
+        self.ink = it["src"] == "SCHNEIER" and it["t"].lower().startswith("friday squid blogging")
+        self.pet_until = 0
         self.lay = fit_headline(it["t"], X1 - X0)
         self.story_t0 = now
         self.head_done = now + self.lay.chars / CPS_HEAD
+        self.ink_at = self.head_done + 0.35
         self.advance_at = self.head_done + ADVANCE
-        self.note_lines = wrap(self.chatter(it) or it.get("note") or LINES[None][0], F_TEXT, X1 - NOTE_X)[:2]
+        chatter = None if self.collection else self.chatter(it)
+        self.note_lines = wrap(chatter or it.get("note") or LINES[None][0], F_TEXT, X1 - NOTE_X)[:2]
         if glitchy:
             self.glitch_until = now + 0.2
 
@@ -1851,6 +2169,8 @@ class App:
             self.report, self.report_sources, self.qr = [], (), None
         if mode == "main" and prev in ("report", "qr", "help", "hack"):
             self.advance_at = max(self.head_done, now) + ADVANCE
+        if mode == "help":
+            self.help_page = 0
         if mode == "sleep":
             self.bl.dim()
         elif prev == "sleep":
@@ -1864,7 +2184,7 @@ class App:
         self.sync(now)
         if now - self.bat_t > 30:
             self.bat, self.bat_t, self.plug = battery(), now, plugged()
-            self.threat = threat_level(self.items, time.time())
+            self.threat = threat_level(self.live, time.time())
         if self.mode == "boot":
             if now - self.mode_t0 > self.boot_len:
                 self.set_mode("main", now)
@@ -1874,6 +2194,12 @@ class App:
             self.dim_attempted = True
             self.dimmed = self.bl.dim()
         if self.mode == "main" and not self.paused and self.items and now > self.advance_at:
+            self.next_story(now)
+
+    def next_story(self, now):
+        if self.collection == "new" and self.idx + 1 == len(self.items):
+            self.open_collection(None, now)
+        else:
             self.show(self.idx + 1, now)
 
     # Keys
@@ -1891,23 +2217,39 @@ class App:
 
     def key_main(self, k, now):
         if k in NEXT:
-            self.show(self.idx + 1, now)
+            self.next_story(now)
+        elif k in ("a", "l"):
+            self.open_collection("new" if k == "a" else "saved", now)
+        elif k == "m":
+            self.toggle_saved(now)
         elif k in PREV:
             self.show(self.idx - 1, now)
         elif k == "enter" and self.cur():
             self.open_report(now)
         elif k == "r":
+            if not self.paused:
+                if self.collection:
+                    self.open_collection(None, now)
+                self.show(0, now, glitchy=False)
+                self.ticker_x = 0.0
             self.f.wake.set()
             self.banner, self.banner_until = "SYNCING...", now + 1.5
         elif k == "p":
             self.paused = not self.paused
             if not self.paused:
+                if self.latest_pending and not self.collection:
+                    self.show(0, now, glitchy=False)
                 self.advance_at = max(self.head_done, now) + ADVANCE
         elif k == "b":
             self.pets = [t for t in self.pets if now - t < 8] + [now]
             pool = PET_SPAM if len(self.pets) >= 4 else PET_LINES
-            self.pet_line = self.rnd.choice([x for x in pool if x != self.pet_line] or pool)
-            self.pet_lines = wrap(self.pet_line, F_TEXT, X1 - NOTE_X)[:2]
+            if self.ink:
+                self.pet_line = INK_PET
+                self.ink_at = min(self.ink_at, now - 4.3)
+                self.advance_at = max(self.advance_at, now + 6)
+            else:
+                self.pet_line = self.rnd.choice([x for x in pool if x != self.pet_line] or pool)
+            self.pet_lines = INK_PET.splitlines() if self.ink else wrap(self.pet_line, F_TEXT, X1 - NOTE_X)[:2]
             self.pet_until = now + 2.6
         elif k == "h":
             self.set_mode("hack", now)
@@ -1924,7 +2266,10 @@ class App:
         elif k in HELP:
             self.set_mode("help", now)
         elif k in ("esc", "q"):
-            self.running = False
+            if self.collection:
+                self.open_collection(None, now)
+            else:
+                self.running = False
 
     def key_report(self, k, now):
         top = max(0, len(self.report) - 10)
@@ -1947,7 +2292,10 @@ class App:
         self.mode_t0 -= 10                  # no typing effect when coming back
 
     def key_help(self, k, now):
-        self.set_mode("main", now)
+        if k in NEXT or k in PREV or k in HELP:
+            self.help_page = 1 - self.help_page
+        else:
+            self.set_mode("main", now)
 
     def key_hack(self, k, now):
         self.set_mode("main", now)
@@ -2036,8 +2384,9 @@ class App:
         return img
 
     def draw_top(self, d, now):
-        d.text((4, 1), "ZERO//DAY", font=F_B11, fill=G)
-        x = 4 + tl(F_B11, "ZERO//DAY") + 10
+        title = {"new": "CATCH UP", "saved": "SAVED"}.get(self.collection, "ZERO//DAY")
+        d.text((4, 1), title, font=F_B11, fill=CYAN if self.collection else G)
+        x = 4 + tl(F_B11, title) + 10
         visible = True
         if self.banner and now < self.banner_until:
             status, color = self.banner, AMBER
@@ -2091,13 +2440,16 @@ class App:
         shake = self.rnd.choice((-1, 1)) if mood == "alert" and now - self.head_done < 1.0 else 0
         bob = 1 if (now % 2.4) < 1.2 else 0
         face = FACE_GLOW if mood == "read" and int(now * 7) % 3 else FACE_DARK
+        if self.ink and mood == "happy" and (1.8 < now - self.ink_at < 4.3 or
+                                             not self.paused and 0.6 < self.advance_at - now < 3.2):
+            mood, glance = "idle", 1
         spr = self.nib.render(mood, now, glance, face, tint=tint)
         img.paste(spr, (x + shake, y + bob), spr)
         if mood == "love":
-            for k in range(3):
-                ph = ((now - self.pet_until) * 0.8 + k / 3) % 1
-                hx = x + 10 + k * 22 + int(4 * math.sin((now + k) * 5))
-                draw_heart(d, hx, y + 20 - int(ph * 34), mix(PINK, BLACK, ph * 0.8))
+            for k in range(2):
+                ph = ((now - self.pet_until + 2.6) * 0.75 + 0.5 * k) % 1
+                hx = x + 47 * k + int(3 * math.sin(now * 5))
+                draw_heart(d, hx, y + 18 - int(ph * 19), mix(PINK, BLACK, ph * ph))
 
     def render_main(self, now):
         img = Image.new("RGB", (W, H), BLACK)
@@ -2109,7 +2461,7 @@ class App:
         tint = CAT[it["cat"]][2] if it and it["cat"] and mood not in ("read", "love") else None
         self.draw_nib(img, d, now, mood, 12, 18, tint)      # eyes = the tag's colour
         d.line([(4, 96), (88, 96)], fill=G4)
-        d.text((6, 99), BUDDY, font=F_B11, fill=SPARK)
+        d.text((6, 99), BUDDY, font=F_B11, fill=NIB_LABEL)
         d.text((10 + tl(F_B11, BUDDY), 100), MOOD_WORD[mood], font=F_TINY,
                fill=RED if mood == "alert" else G3)
         lvl = self.threat or 0
@@ -2136,9 +2488,17 @@ class App:
                 d.rectangle([cx + 2, cy + 2, cx + 8, cy + 13], fill=G)
         else:
             self.draw_story(d, now, it)
+            if self.ink:
+                remaining = ADVANCE if self.paused else self.advance_at - now
+                draw_ink(img, d, now - self.ink_at, remaining, self.pet_until - now, len(self.lay.lines) <= 3)
         # bottom: ticker
         d.line([(0, 155), (W, 155)], fill=G4)
-        if self.ticker:
+        if self.collection:
+            action = "REMOVE" if self.marked else "SAVE"
+            d.text((6, 155), "M  %s     X  NEXT     ESC  BACK" % action, F_B11, CYAN)
+        elif self.away and now < self.welcome_until:
+            d.text((6, 155), "%d NEW WHILE AWAY    A  CATCH UP" % len(self.away), F_B11, CYAN)
+        elif self.ticker:
             self.ticker_x = (self.ticker_x + 24 * min(0.5, now - self.last_frame)) % self.ticker.width
             x = int(self.ticker_x)
             seg = self.ticker.crop((x, 0, min(self.ticker.width, x + W), 12))
@@ -2149,6 +2509,8 @@ class App:
 
     def draw_story(self, d, now, it):
         meta = "%s  %02d/%02d" % (ago(it["ts"], time.time()), self.idx + 1, len(self.items))
+        if self.marked:
+            meta = "* " + meta
         meta_x = X1 - tl(F_TINY, meta)
         more = "+%d" % (it["n"] - 1) if it["n"] > 1 else ""
         category = CAT.get(it["cat"])
@@ -2168,7 +2530,7 @@ class App:
             _, badge, col, *_ = category
             d.rectangle([x, 18, x + badge_width, 28], fill=col)
             d.text((x + 2, 18), badge, font=F_B9, fill=BLACK)
-        d.text((meta_x, 19), meta, font=F_TINY, fill=G3)
+        d.text((meta_x, 19), meta, font=F_TINY, fill=CYAN if self.marked else G3)
         lay = self.lay
         n = int((now - self.story_t0) * CPS_HEAD)
         cx, cy = type_out(d, X0, 33, lay.lines, lay.font, lay.lh, n, INK)
@@ -2178,10 +2540,19 @@ class App:
         for dx in range(X0, X1, 4):
             d.point((dx, 117), fill=G4)
         t_note = self.head_done + 0.35
-        if now >= t_note:
-            d.text((X0, 121), BUDDY + ">", font=F_B11, fill=SPARK)
-            lines = self.pet_lines if now < self.pet_until else self.note_lines
-            m = int((now - t_note) * CPS_NOTE) if now >= self.pet_until else 999
+        if now >= t_note or now < self.pet_until:
+            d.text((X0, 121), BUDDY + ">", font=F_B11, fill=NIB_LABEL)
+            lines = self.note_lines
+            m = int((now - t_note) * CPS_NOTE)
+            if now < self.pet_until:
+                lines, m = self.pet_lines, 999
+            elif self.ink:
+                if not self.paused and self.advance_at - now < 3.4:
+                    lines = ("see you next friday,", "ink.")
+                elif now - self.ink_at < 3.4:
+                    lines = ("the squid post!", "wait. who's that?")
+                else:
+                    lines = ("hey, ink!", "press b to pet us.")
             cx, cy = type_out(d, NOTE_X, 121, lines, F_TEXT, 14, m, G)
             done = m >= sum(len(x) + 1 for x in lines)
             if not done or int(now * 2) % 2 == 0:
@@ -2242,19 +2613,29 @@ class App:
     def render_help(self, now):
         img = Image.new("RGB", (W, H), BLACK)
         d = Draw(img)
-        d.rectangle([0, 0, W, 13], fill=G)
-        d.text((4, 1), "%s // KEYS" % BUDDY, font=F_B11, fill=BLACK)
-        rows = [("X C SPACE", "next story"), ("F Z", "previous story"), ("ENTER", "intel report, then QR"),
-                ("R", "refresh feeds"), ("P", "pause auto-scroll"), ("D", "brightness"), ("N", "night clock"),
-                ("B", "pet %s" % BUDDY.lower()), ("H", "hack mode"), ("S", "scanlines on / off"), ("ESC Q", "quit")]
-        y = 18
-        for k, v in rows:
-            d.text((10, y), k, font=F_B11, fill=AMBER)
-            d.text((100, y), v, font=F_SMALL, fill=G2)
-            y += 12
-        d.text((10, H - 12), "any key: back. idle a while: the screen dims.", font=F_TINY, fill=G3)
-        spr = self.nib.render("happy", now, 0, FACE_DARK, 3)
-        img.paste(spr, (W - spr.width - 12, 40), spr)
+        font = F_HEAD[13]
+        if self.help_page == 0:
+            title = "READING"
+            rows = (("X C SPACE", "Next story or QR source"), ("F Z", "Previous story"),
+                    ("ENTER", "Report, then QR code"), ("A", "Catch up on new stories"),
+                    ("M", "Save or remove story"), ("L", "Open saved stories"), ("R", "Refresh and show latest"))
+        else:
+            title = "NIB AND DISPLAY"
+            rows = (("P", "Pause or resume"), ("B", "Pet Nib and Ink"), ("D", "Change brightness"),
+                    ("N", "Night clock"), ("S", "Toggle scanlines"), ("H", "Terminal animation"),
+                    ("ESC Q", "Go back or quit"))
+        d.rectangle([0, 0, W, 18], fill=G)
+        d.text((7, 1), title, font, BLACK)
+        d.text((W - 47, 1), "%d / 2" % (self.help_page + 1), font, BLACK)
+        for i, (key, action) in enumerate(rows):
+            y = 21 + i * 18
+            if i % 2:
+                d.rectangle([0, y - 1, W, y + 16], fill=FACE_GLOW)
+            d.text((7, y), key, font, AMBER)
+            d.text((93, y), action, font, INK)
+        d.line([(0, 148), (W, 148)], fill=G3)
+        d.text((7, 151), "I or X  Next page", font, G)
+        d.text((W - 80, 151), "Esc  Back", font, CYAN)
         return img
 
     def render_hack(self, now):
@@ -2321,7 +2702,8 @@ def run():
             cleanup.callback(bl.reset)
             fetcher = Fetcher()
             fetcher.start()
-            app = App(fetcher, bl, time.monotonic())
+            app = App(fetcher, bl, time.monotonic(), saved_path=SAVED_FILE)
+            cleanup.callback(app.save_session)
             while app.running:
                 now = time.monotonic()
                 for k in kb.read():
@@ -2422,18 +2804,22 @@ def cli_shots(out):
     snap("9_sleep", 61.0)
     app.set_mode("help", 70.0)
     snap("10_help", 70.5)
+    app.on_key("i", 71.0)
+    snap("10b_display", 71.5)
     print("saved to", out)
 
 
-def make_icon(path):
-    spr = Nib().render("idle", 0.5, 0, FACE_DARK, 4)
-    icon = Image.new("RGBA", (100, 100), (0, 0, 0, 0))
-    d = ImageDraw.Draw(icon)
-    d.rounded_rectangle([0, 0, 99, 99], radius=18, fill=(8, 14, 11, 255))
-    for y in range(6, 95, 3):
-        d.line([(8, y), (91, y)], fill=(12, 28, 18, 255))
-    icon.alpha_composite(spr, ((100 - spr.width) // 2, (100 - spr.height) // 2 + 2))
-    icon.save(path)
+def make_icon(path, size=100):
+    # Render both launcher sizes from the same sprite the reader uses.
+    scale = round(size / 25)
+    canvas = Image.new("RGBA", (size, size))
+    draw = ImageDraw.Draw(canvas)
+    draw.rounded_rectangle((0, 0, size - 1, size - 1), radius=size // 8, fill=(7, 14, 11))
+    for y in range(scale, size - scale, max(3, round(scale * 0.8))):
+        draw.line((scale * 2, y, size - 1 - scale * 2, y), fill=(12, 33, 20), width=max(1, scale // 4))
+    nib = Nib().render("idle", 0.39, s=scale)
+    canvas.alpha_composite(nib, ((size - nib.width) // 2, round(3.5 * scale)))
+    canvas.save(path)
 
 
 if __name__ == "__main__":

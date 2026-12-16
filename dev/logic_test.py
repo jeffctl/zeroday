@@ -1,4 +1,5 @@
 """Regression checks that run without the CardputerZero or a live feed."""
+import io
 import json
 import pathlib
 import struct
@@ -60,6 +61,27 @@ class NewsTests(unittest.TestCase):
             with self.subTest(title=title):
                 self.assertEqual(z.categorize({"t": title})["cat"], wanted)
 
+    def test_zero_day_comments_do_not_claim_exploitation(self):
+        item = story("Vendor says zero-day vulnerability was not actively exploited")
+        old_claims = ("exploited in the wild. don't wait on this one.",
+                      "the bad guys found it first. again.", "being exploited right now. patch it.")
+        candidates = [text for _, text, _ in z.note_candidates(z.categorize(item))]
+        for claim in old_claims:
+            with self.subTest(claim=claim):
+                self.assertNotIn(claim, candidates)
+                notes = {z.skey(item): [claim, claim]}
+                head, = z.build_view([item], notes)
+                self.assertIn(head["note"], candidates)
+                self.assertEqual(notes[z.skey(item)][0], head["note"])
+
+    def test_corrected_headline_drops_previous_tag_comment(self):
+        row = story("Vendor says Gateway vulnerability is not a zero-day", id="bulletin")
+        old = z.LINES["0day"][2]
+        notes = {z.skey(row): [old, old]}
+        head, = z.build_view([row], notes)
+        self.assertEqual(head["cat"], "vuln")
+        self.assertNotEqual(head["note"], old)
+
     def test_identity_uses_full_source_id_or_link(self):
         now = 1_800_000_000
         prefix = "Vendor describes the incident response and recovery effort over the holiday weekend"
@@ -114,6 +136,20 @@ class NewsTests(unittest.TestCase):
         second["s"] = first["s"]
         self.assertEqual(len(z.build_view([first, second], {}, now)), 1)
 
+    def test_third_outlet_cannot_join_conflicting_bulletins(self):
+        now = 1_800_000_000
+        title = "Acme publishes a Gateway security update"
+        one = dict(story(title, stamp=now - 1), s="CVE-2099-12345")
+        two = story(title, "TWO", stamp=now - 2)
+        three = dict(story(title, "THREE", stamp=now - 3), s="CVE-2099-67890")
+        for unnumbered in (now, now - 2, now - 4):
+            with self.subTest(unnumbered=unnumbered):
+                view = z.build_view([one, dict(two, ts=unnumbered), three], {}, now)
+                self.assertEqual(sorted(row["n"] for row in view), [1, 2])
+                for row in view:
+                    sources = {row["src"], *(alt["src"] for alt in row["alts"])}
+                    self.assertFalse({"ONE", "THREE"} <= sources)
+
     def test_threat_keeps_recent_evidence_from_alternate_coverage(self):
         now = 1_800_000_000
         rows = [story("Gateway patches CVE-2099-12345", stamp=now - 60),
@@ -142,6 +178,34 @@ class NewsTests(unittest.TestCase):
 
 
 class FeedTests(unittest.TestCase):
+    def test_feed_limit_keeps_newest_unique_articles_regardless_of_xml_order(self):
+        def entry(i):
+            return (f"<item><title>Bulletin {i}</title><guid isPermaLink='false'>{i}</guid>"
+                    f"<pubDate>Sun, 06 Dec 2026 12:{i:02d}:00 GMT</pubDate></item>").encode()
+
+        rows = [entry(i) for i in range(z.PER_FEED + 1)]
+        # The same newer article appears twice, with its time expressed in a different zone.
+        latest = entry(40).replace(b"12:40:00 GMT", b"05:40:00 -0700")
+        for entries in (rows + [latest, latest], [latest, latest] + rows[::-1]):
+            xml = RSS[:RSS.index(b"<item>")] + b"".join(entries) + b"</channel></rss>"
+            with patch.object(z.time, "time", return_value=z.parse_date("2026-12-06T12:45:00Z")):
+                parsed = z.parse_feed(xml, "ONE", ONE)
+            self.assertEqual([it["id"] for it in parsed], ["40", *map(str, range(z.PER_FEED, 1, -1))])
+
+    def test_atom_cap_prioritizes_published_time_and_eligible_stories(self):
+        data = b"""<feed xmlns="http://www.w3.org/2005/Atom">
+          <title>Release notes</title><id>urn:feed</id><updated>2026-12-06T11:00:00Z</updated>
+          <entry><title>Future</title><updated>2026-12-07T11:00:00Z</updated></entry>
+          <entry><title>Undated</title></entry>
+          <entry><title>Old</title><updated>2026-12-06T11:00:00Z</updated>
+            <published>2026-12-06T09:00:00Z</published></entry>
+          <entry><title>New</title><published>2026-12-06T11:30:00+01:00</published>
+            <updated>2026-12-06T10:00:00Z</updated></entry>
+          </feed>"""
+        with (patch.object(z.time, "time", return_value=z.parse_date("2026-12-06T11:00:00Z")),
+              patch.object(z, "PER_FEED", 3)):
+            self.assertEqual([row["t"] for row in z.parse_feed(data, "ONE")], ["New", "Old", "Undated"])
+
     def test_rss_guid_and_atom_base(self):
         item, = z.parse_feed(RSS, "ONE", ONE)
         self.assertEqual((item["id"], item["l"]), ("https://example.test/advisory",) * 2)
@@ -279,6 +343,71 @@ class CacheAndAppTests(unittest.TestCase):
         self.assertEqual(z.Fetcher().items, [])
         z.save_conf({"scanlines": True})
         self.assertEqual(z.load_conf(), {"scanlines": True})
+
+    def test_upgrade_rechecks_full_old_feed_once_and_keeps_offline_copy(self):
+        now = time.time()
+        rows = [story(f"Post {i}", link=f"{ONE}/{i}", stamp=now - 900 + i)
+                for i in range(z.PER_FEED)]
+        latest = story("Latest article", link=ONE + "/new", stamp=now - 1)
+        before = z.publisher_snapshot(ONE, rows, now - 20, '"same"', resolved_url=ONE)
+        partial = z.publisher_snapshot(TWO, [], now - 20, '"small"', resolved_url=TWO)
+        self.cache.parent.mkdir()
+        self.cache.write_text(json.dumps({"schema": 2, "feeds": {"ONE": before, "TWO": partial}}))
+        f = z.Fetcher()
+        self.assertEqual(f.items[0]["t"], rows[-1]["t"])
+        with patch.object(z, "fetch_all", return_value=[None, None]):
+            f.refresh()
+        self.assertEqual(len(z.Fetcher().items), z.PER_FEED)
+
+        requests = []
+
+        def serve(batch):
+            requests.append(batch)
+            body = None if batch[0][2] else [latest] + rows[:0:-1]
+            return [z.FeedResult(body, '"same"', "", now, ONE), z.FeedResult(None, '"small"', "", now, TWO)]
+
+        with patch.object(z, "fetch_all", side_effect=serve):
+            f.refresh()
+            restarted = z.Fetcher()
+            restarted.refresh()
+        self.assertEqual(restarted.items[0]["t"], latest["t"])
+        self.assertEqual([[req[2] for req in batch] for batch in requests],
+                         [["", '"small"'], ['"same"', '"small"']])
+
+    def test_legacy_flat_cache_orders_before_limiting(self):
+        now = time.time()
+        rows = [story(f"Post {i}", link=f"{ONE}/{i}", stamp=now - 900 + i)
+                for i in range(z.PER_FEED + 1)]
+        self.cache.parent.mkdir()
+        self.cache.write_text(json.dumps({"items": rows}))
+        self.assertEqual(z.Fetcher().items[0]["t"], rows[-1]["t"])
+
+    def test_scheduled_articles_after_the_cutoff_on_an_unchanged_feed(self):
+        entries = (f"<item><title>Story {i}</title><pubDate>Sun, 06 Dec 2026 12:{i:02d}:00 GMT</pubDate></item>"
+                   for i in (14, 11, 12))
+        data = RSS[:RSS.index(b"<item>")] + "".join(entries).encode() + b"</channel></rss>"
+        start = z.parse_date("2026-12-06T12:11:50Z")
+        replies = []
+
+        def serve(req, timeout):
+            if req.has_header("If-none-match") or req.has_header("If-modified-since"):
+                replies.append(304)
+                raise z.urllib.error.HTTPError(ONE, 304, "Not modified", {}, io.BytesIO())
+            replies.append(200)
+            response = io.BytesIO(data)
+            response.url, response.status = ONE, 200
+            response.headers = {"ETag": '"one"', "Last-Modified": "Sun, 06 Dec 2026 12:11:00 GMT"}
+            return response
+
+        with (patch.multiple(z, PER_FEED=1, FEEDS=(("ONE", ONE),)),
+              patch.object(z.urllib.request, "build_opener") as opener, patch.object(z.time, "time") as clock):
+            opener.return_value.open.side_effect = serve
+            for offset, expected in [(0, 11), (9, 11), (10, 12), (60, 12), (130, 14), (150, 14)]:
+                clock.return_value = start + offset
+                f = z.Fetcher()  # Reopen the cache between polls.
+                f.refresh()
+                self.assertEqual([it["t"] for it in f.items], [f"Story {expected}"])
+        self.assertEqual(replies, [200, 304, 200, 304, 200, 304])
 
     def test_oversized_cache_update_keeps_previous_readable_file(self):
         old = story("Cached story", id="old")
@@ -444,6 +573,92 @@ class CacheAndAppTests(unittest.TestCase):
                 server.shutdown()
                 worker.join()
 
+    def test_new_lead_replaces_cached_story_at_boot_and_during_rotation(self):
+        now = time.time()
+        old = story("Local event", stamp=now - 2000)
+        new = story("Weather today", "TWO", stamp=now - 100)
+        z.save_cache({"ONE": z.publisher_snapshot(ONE, [old], now - 900)}, {})
+        for phase in ("boot", "reading", "timer due"):
+            with self.subTest(phase=phase), patch.object(z, "save_cache"):
+                f = z.Fetcher()
+                app = z.App(f, z.NoBacklight(), 0)
+                if phase != "boot":
+                    app.on_key("x", 1)
+                self.assertEqual(app.cur()["t"], old["t"])
+                replies = [z.FeedResult(None, "", ""), z.FeedResult([new], "", "")]
+                with patch.object(z, "fetch_all", return_value=replies):
+                    f.refresh()
+                app.tick({"boot": app.boot_len + 1, "reading": 2, "timer due": app.advance_at + 1}[phase])
+                self.assertEqual((app.mode, app.idx, app.cur()["t"]), ("main", 0, new["t"]))
+                self.assertEqual(app.lay.lines, [new["t"]])
+                app.tick(app.advance_at + 0.1)
+                self.assertEqual(app.cur()["t"], old["t"])
+
+    def test_new_coverage_takes_the_lead_even_when_the_group_is_known(self):
+        now = time.time()
+        lead = story("Local event", stamp=now - 120)
+        old = story("Northbridge announces an update", "TWO", stamp=now - 600)
+        new = story(old["t"], link=ONE + "/update", stamp=now - 10)
+        z.save_cache({"ONE": z.publisher_snapshot(ONE, [lead], now - 90),
+                      "TWO": z.publisher_snapshot(TWO, [old], now - 90)}, {})
+        f = z.Fetcher()
+        app = z.App(f, z.NoBacklight(), 0)
+        app.on_key("x", 1)
+        replies = [z.FeedResult([lead, new], "", ""), z.FeedResult(None, "", "")]
+        with patch.object(z, "fetch_all", return_value=replies):
+            f.refresh()
+        self.assertEqual(f.new, 0)
+        app.tick(2)
+        self.assertEqual((app.idx, app.cur()["l"], app.cur()["n"]), (0, new["l"], 2))
+
+    def test_new_lead_with_same_publication_time_follows_feed_order(self):
+        stamp = time.time() - 30
+        old = story("Local event", "TWO", stamp=stamp)
+        first = story("Weather today", stamp=stamp)
+        f = z.Fetcher()
+        f.items = z.build_view([old], {})
+        app = z.App(f, z.NoBacklight(), 0)
+        app.on_key("x", 1)
+        f.items = z.build_view([first, old], {})
+        f.version += 1
+        app.tick(2)
+        self.assertEqual((app.idx, app.cur()["t"]), (0, first["t"]))
+
+    def test_paused_story_waits_for_resume_before_showing_new_lead(self):
+        now = time.time()
+        old = story("Local event", stamp=now - 120)
+        new = story("Weather today", "TWO", stamp=now - 60)
+        f = z.Fetcher()
+        f.items = z.build_view([old], {})
+        app = z.App(f, z.NoBacklight(), 0)
+        app.on_key("x", 1)
+        app.on_key("p", 2)
+        f.items = z.build_view([new, old], {})
+        f.version += 1
+        app.tick(3)
+        self.assertEqual(app.cur()["t"], old["t"])
+        app.on_key("p", 4)
+        app.tick(4)
+        self.assertEqual(app.cur()["t"], new["t"])
+
+    def test_backfill_keeps_position_and_manual_refresh_returns_to_first(self):
+        now = time.time()
+        rows = [story("Local event", stamp=now - 20),
+                story("Weather today", "TWO", stamp=now - 60)]
+        f = z.Fetcher()
+        f.items = z.build_view(rows, {})
+        app = z.App(f, z.NoBacklight(), 0)
+        app.on_key("x", 1)
+        app.on_key("x", 2)
+        rows.append(story("Earlier bulletin", link=ONE + "/old", stamp=now - 600))
+        f.items = z.build_view(rows, {})
+        f.version += 1
+        app.tick(3)
+        self.assertEqual(app.idx, 1)
+        app.on_key("r", 4)
+        self.assertTrue(f.wake.is_set())
+        self.assertEqual(app.idx, 0)
+
     def test_report_and_qr_keep_the_open_story_through_refresh(self):
         old = story("Gateway update", id="a")
         alternate = story(old["t"], "TWO", "https://two.example.test/update", stamp=old["ts"] - 1, id="b")
@@ -464,10 +679,255 @@ class CacheAndAppTests(unittest.TestCase):
         app.on_key("x", 5)
         app.frame(5.5)
         self.assertEqual(app.qr[0], alternate["l"])
+        # The original group can return below a newer headline while the QR is open.
+        incoming = story("Another story", id="d", link=ONE + "/new", stamp=old["ts"] + 30)
+        f.items = z.build_view([old, alternate, incoming], {})
+        f.version += 1
+        app.tick(5.6)
+        app.frame(5.7)
+        self.assertEqual(app.qr[0], alternate["l"])
         app.on_key("q", 6)
         app.on_key("esc", 7)
         self.assertEqual(app.mode, "main")
+        self.assertEqual(app.cur()["id"], "d")
         self.assertFalse(app.report_sources)
+
+    def test_ink_only_visits_schneiers_friday_squid_posts(self):
+        title = "Friday Squid Blogging: A very small squid"
+        f = z.Fetcher()
+        for src, text, visitor in (("SCHNEIER", title, True), ("TWO", title, False),
+                                   ("SCHNEIER", "Squid proxy gets an update", False)):
+            with self.subTest(source=src, text=text):
+                f.items = z.build_view([story(text, src)], {})
+                app = z.App(f, z.NoBacklight(), 0)
+                app.on_key("x", 1)
+                self.assertEqual(app.ink, visitor)
+                app.on_key("b", 8)
+                self.assertEqual(app.pet_line == z.INK_PET, visitor)
+                self.assertEqual(app.mood(8, app.cur()), "love")
+
+    def test_ink_keeps_text_and_meter_clear_at_both_headline_lengths(self):
+        for length in (1, 15):
+            title = "Friday Squid Blogging: " + "Giant squid " * length
+            f = z.Fetcher()
+            f.items = z.build_view([story(title, "SCHNEIER")], {})
+            app = z.App(f, z.NoBacklight(), 0)
+            app.on_key("x", 1)
+            start = app.head_done + 0.4
+            bottom = 33 + len(app.lay.lines) * app.lay.lh
+            self.assertEqual(bottom > 81, length > 1)
+            areas = [(z.X0, 18, z.W, bottom), (0, 114, 92, 154), (0, 0, z.W, 15)]
+            with patch.object(z.time, "time", return_value=f.items[0]["ts"] + 5):
+                app.bat = None
+                with patch.object(z.time, "strftime", return_value="10:00am"):
+                    base = app.render_main(start)
+                    for i in range(216):
+                        now = start + i / 10
+                        if i == 53:
+                            app.on_key("b", now)
+                        frame = app.render_main(now)
+                        for box in areas:
+                            self.assertEqual(frame.crop(box).tobytes(), base.crop(box).tobytes(),
+                                             (length, i, box))
+
+    def test_blue_splat_only_changes_the_laptop(self):
+        nib = z.Nib()
+        dark = nib.render("idle", 0.1)
+        light = nib.render("idle", 0.6)
+        for image in (dark, light):
+            r, g, b, _ = image.getpixel((8 * 4, 15 * 4))
+            self.assertGreater(b, g)
+            self.assertGreater(g, r)
+            self.assertEqual(image.getpixel((5 * 4, 14 * 4))[:3], z.ART_COLORS["P"])
+        self.assertNotEqual(dark.getpixel((32, 60)), light.getpixel((32, 60)))
+
+    def test_catchup_counts_stories_once_and_returns_to_latest(self):
+        now = time.time()
+        f = z.Fetcher()
+        old = story("Original story", stamp=now - 600)
+        f.items = z.build_view([old], {})
+        z.App(f, z.NoBacklight(), 0).save_session()
+        also = story(old["t"], "TWO", stamp=now - 180)
+        first = story("New weather report", link=ONE + "/sun", stamp=now - 120)
+        second = story("City council vote", link=ONE + "/vote", stamp=now - 60)
+        f.items = z.build_view([old, also, first, second], {})
+        app = z.App(f, z.NoBacklight(), 0)
+        app.on_key("x", 1)
+        self.assertGreater(app.welcome_until, 1)
+        app.on_key("a", 2)
+        self.assertEqual([i["t"] for i in app.items], [second["t"], first["t"]])
+        app.tick(app.advance_at + 1)
+        self.assertEqual(app.cur()["t"], first["t"])
+        newer = story("Traffic report", link=ONE + "/traffic", stamp=now - 10)
+        f.items = z.build_view([newer, first, second, old], {})
+        f.version += 1
+        app.tick(app.advance_at - 1)
+        self.assertEqual(app.cur()["t"], first["t"])
+        app.tick(app.advance_at + 1)
+        self.assertIsNone(app.collection)
+        self.assertEqual(app.cur()["t"], newer["t"])
+
+    def test_first_visit_and_empty_session_do_not_invent_a_backlog(self):
+        f = z.Fetcher()
+        f.items = z.build_view([story("Only article")], {})
+        app = z.App(f, z.NoBacklight(), 0)
+        app.on_key("x", 1)
+        app.on_key("a", 2)
+        self.assertFalse(app.away)
+        self.assertIsNone(app.collection)
+        app.save_session()
+        z.App(z.Fetcher(), z.NoBacklight(), 0).save_session()
+        restarted = z.App(f, z.NoBacklight(), 0)
+        self.assertFalse(restarted.away)
+        self.assertEqual(restarted.welcome_until, 0)
+
+    def test_saved_group_survives_offline_restart_with_both_links(self):
+        path = self.cache.parent / "saved.json"
+        f = z.Fetcher()
+        lead = story("Two sources on this story", id="one")
+        alt = story(lead["t"], "TWO", stamp=lead["ts"] - 60)
+        f.items = z.build_view([lead, alt], {})
+        app = z.App(f, z.NoBacklight(), 0, saved_path=path)
+        app.on_key("x", 1)
+        app.on_key("m", 2)
+        self.assertTrue(app.marked)
+        with patch.object(z.time, "time", return_value=time.time() + 10 * z.DAY):
+            offline = z.App(z.Fetcher(), z.NoBacklight(), 0, saved_path=path)
+            offline.on_key("x", 1)
+            self.assertIsNone(offline.cur())
+            offline.on_key("l", 2)
+            self.assertEqual(offline.cur()["t"], lead["t"])
+            offline.on_key("enter", 3)
+            offline.on_key("enter", 4)
+            offline.frame(4.1)
+            self.assertEqual(offline.qr[0], lead["l"])
+            offline.on_key("x", 5)
+            offline.frame(5.1)
+            self.assertEqual(offline.qr[0], alt["l"])
+            offline.on_key("q", 6)
+            offline.on_key("q", 7)
+            offline.on_key("m", 8)
+            self.assertIsNone(offline.cur())
+            self.assertIsNone(offline.collection)
+            self.assertEqual(z.load_saved(path), [])
+
+    def test_regrouping_refreshes_saved_marker_and_removes_only_one_copy(self):
+        now = time.time()
+        one = story("Article North", stamp=now - 10)
+        two = story("Article South", "TWO", stamp=now - 30)
+        for save_both in (False, True):
+            with self.subTest(save_both=save_both):
+                f = z.Fetcher()
+                f.items = z.build_view([one, two], {})
+                app = z.App(f, z.NoBacklight(), 0)
+                app.on_key("x", 1)
+                if save_both:
+                    app.on_key("m", 2)
+                for t, k in enumerate(("x", "m", "f"), 3):
+                    app.on_key(k, t)
+                self.assertEqual(app.marked, save_both)
+                f.items = z.build_view([one, dict(two, t=one["t"])], {})
+                f.version += 1
+                app.tick(6)
+                self.assertEqual(app.cur()["n"], 2)
+                self.assertTrue(app.marked)
+                app.on_key("m", 7)
+                self.assertEqual([it["l"] for it in app.saved], [two["l"]] if save_both else [])
+                self.assertEqual(app.marked, save_both)
+                if save_both:
+                    app.on_key("l", 8)
+                    app.on_key("m", 9)
+                    self.assertFalse(app.marked)
+                    self.assertIsNone(app.collection)
+
+    def test_saved_and_paused_rotation_survive_a_refresh(self):
+        f = z.Fetcher()
+        a, b = story("Existing article"), story("Earlier article", link=ONE + "/old", stamp=time.time() - 300)
+        f.items = z.build_view([a, b], {})
+        app = z.App(f, z.NoBacklight(), 0)
+        for t, k in enumerate(("x", "m", "x", "p", "l"), 1):
+            app.on_key(k, t)
+        new = story("New first headline", link=ONE + "/new", stamp=time.time() - 5)
+        f.items = z.build_view([new, a, b], {})
+        f.version += 1
+        app.tick(6)
+        self.assertEqual(app.cur()["t"], a["t"])
+        app.on_key("esc", 7)
+        self.assertEqual(app.cur()["t"], b["t"])
+        app.on_key("p", 8)
+        self.assertEqual(app.cur()["t"], new["t"])
+        self.assertTrue(app.running)
+
+    def test_saved_list_does_not_overwrite_on_error_or_evict_at_limit(self):
+        path = self.cache.parent / "saved.json"
+        path.parent.mkdir()
+        path.write_text("broken")
+        f = z.Fetcher()
+        f.items = z.build_view([story("A"), story("B", link=ONE + "/b")], {})
+        app = z.App(f, z.NoBacklight(), 0, saved_path=path)
+        app.on_key("x", 1)
+        app.on_key("m", 2)
+        self.assertIn("ERROR", app.banner)
+        self.assertEqual(path.read_text(), "broken")
+        path.write_text("[]")
+        app = z.App(f, z.NoBacklight(), 0, saved_path=path)
+        app.on_key("x", 1)
+        with patch.object(z, "write_json", side_effect=OSError("full")):
+            app.on_key("m", 2)
+        self.assertFalse(app.marked)
+        self.assertEqual(path.read_text(), "[]")
+        app.on_key("m", 3)
+        app.on_key("x", 4)
+        with patch.object(z, "SAVED_LIMIT", 1):
+            app.on_key("m", 5)
+        self.assertIn("FULL", app.banner)
+        self.assertEqual([it["t"] for it in z.load_saved(path)], [f.items[0]["t"]])
+
+    def test_help_has_two_readable_pages_and_returns_to_the_same_story(self):
+        f = z.Fetcher()
+        f.items = z.build_view([story("One"), story("Two", link=ONE + "/two")], {})
+        app = z.App(f, z.NoBacklight(), 0)
+        app.on_key("x", 1)
+        app.on_key("x", 2)
+        for now, (key, page) in enumerate((("i", 0), ("i", 1), ("x", 0), ("f", 1)), 3):
+            app.on_key(key, now)
+            self.assertEqual((app.mode, app.help_page), ("help", page))
+            with patch.object(z, "Draw") as draw:
+                app.render_help(now)
+            labels = [call.args for call in draw.return_value.text.call_args_list]
+            self.assertEqual(len(labels), 18)
+            self.assertIn("B" if page else "M", [text for _, text, *_ in labels])
+            right = {}
+            for (x, y), text, font, _ in labels:
+                self.assertIs(font, z.F_HEAD[13])
+                self.assertGreater(x, right.get(y, -1))
+                right[y] = x + z.tl(font, text)
+                self.assertLessEqual(right[y], z.W)
+                self.assertLessEqual(y + sum(font.getmetrics()), z.H)
+        app.on_key("esc", 7)
+        self.assertEqual((app.mode, app.idx), ("main", 1))
+        app.on_key("i", 8)
+        self.assertEqual(app.help_page, 0)
+
+    def test_catchup_and_saved_views_do_not_replace_the_live_session(self):
+        f = z.Fetcher()
+        original = story("Original", stamp=time.time() - 1000)
+        f.items = z.build_view([original], {})
+        app = z.App(f, z.NoBacklight(), 0)
+        app.on_key("x", 1)
+        app.on_key("m", 2)
+        app.on_key("l", 3)
+        recent = story("Traffic update", link=ONE + "/traffic")
+        f.items = z.build_view([original, recent], {})
+        f.version += 1
+        app.tick(4)
+        self.assertEqual(app.collection, "saved")
+        self.assertEqual(app.cur()["l"], original["l"])
+        app.save_session()
+        self.assertNotIn(original["l"], self.conf.read_text())
+        self.assertEqual(z.App(f, z.NoBacklight(), 0).away, [])
+        app.on_key("l", 5)
+        self.assertEqual(app.cur()["l"], recent["l"])
 
     def test_controls_and_dim_wake(self):
         class Light(z.NoBacklight):
@@ -566,6 +1026,34 @@ class CacheAndAppTests(unittest.TestCase):
         self.assertLessEqual(badge[2], meta[0] - 4)
 
 
+class StoreTests(unittest.TestCase):
+    def test_icons_match_the_reader_sprite(self):
+        root = pathlib.Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as folder:
+            output = pathlib.Path(folder) / "icon.png"
+            for path, size in (("icon.png", 100), ("store/icon.png", 256)):
+                z.make_icon(output, size)
+                with self.subTest(path=path), z.Image.open(output) as fresh, z.Image.open(root / path) as saved:
+                    self.assertEqual(saved.size, (size, size))
+                    self.assertEqual(saved.convert("RGBA").tobytes(), fresh.tobytes())
+
+    def test_listing_matches_app_and_store_dimensions(self):
+        root = pathlib.Path(__file__).resolve().parents[1]
+        manifest = json.loads((root / "app-builder.json").read_text())
+        self.assertEqual(manifest["version"].rsplit("-", 1)[0], z.VERSION)
+        self.assertEqual(manifest["bin_name"], manifest["package_name"])
+        listing = manifest["store"]
+        self.assertTrue(1 <= len(listing["summary"]) <= 80)
+        self.assertRegex(listing["share_code"], r"^[A-Z0-9]{4}$")
+        self.assertTrue(1 <= len(listing["screenshots"]) <= 6)
+        self.assertEqual(len(set(listing["screenshots"])), len(listing["screenshots"]))
+        for path in [listing["icon"], *listing["screenshots"]]:
+            with self.subTest(path=path), z.Image.open(root / path) as image:
+                self.assertEqual(image.format, "PNG")
+                self.assertEqual(image.size, (256, 256) if path == listing["icon"] else (z.W, z.H))
+                image.verify()
+
+
 class KeyboardTests(unittest.TestCase):
     def test_launcher_keyboard_path_is_shared(self):
         path = "/dev/input/test-launcher-keyboard"
@@ -616,6 +1104,15 @@ class KeyboardTests(unittest.TestCase):
                 kb.read()
             with self.assertRaisesRegex(OSError, "keyboard disconnected"):
                 kb.read()
+
+    def test_holding_a_collection_key_cannot_toggle_or_remove_twice(self):
+        with (patch.dict(z.os.environ, {"APPLAUNCH_LINUX_KEYBOARD_DEVICE": "/dev/input/configured"}),
+              patch.object(z.os, "open", return_value=42)):
+            kb = z.Keyboard()
+        events = b"".join(kb.EVENT.pack(0, 0, 1, code, value)
+                          for code in (30, 23, 38, 50, 45) for value in (1, 2, 0))
+        with patch.object(z.os, "read", return_value=events):
+            self.assertEqual(kb.read(), ["a", "i", "l", "m", "x", "x"])
 
     def test_keyboard_discards_overrun_and_restores_held_shifts(self):
         def event(typ, code, val=0):
